@@ -1,36 +1,24 @@
 {
   "name": "@ai-native-solutions/fallinsurance-sdk",
   "version": "1.0.0",
-  "description": "UK GI insurance broker toolkit: IDD demands & needs, IPID tracking, CASS 5 config, commission accounting, renewal pipeline, claims register, audit chain, offline T0 rules.",
+  "description": "fallinsurance SDK · sovereign single-file library extracted from fallinsurance/index.html",
   "type": "module",
   "main": "src/index.js",
-  "exports": {
-    ".": "./src/index.js"
+  "types": "src/index.d.ts",
+  "files": ["src", "docs", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/",
+    "smoke": "node examples/smoke.js"
   },
-  "files": [
-    "src",
-    "README.md",
-    "LICENSE"
-  ],
-  "keywords": [
-    "insurance",
-    "broker",
-    "uk",
-    "fca",
-    "idd",
-    "ipid",
-    "cass5",
-    "renewal",
-    "claims",
-    "commission"
-  ],
+  "keywords": ["fallinsurance", "sdk", "sovereign", "ai-native-solutions"],
   "author": "AI-Native Solutions",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/sjgant80-hub/fallinsurance-sdk.git"
   },
-  "engines": {
-    "node": ">=18"
+  "homepage": "https://sjgant80-hub.github.io/fallinsurance-sdk/",
+  "publishConfig": {
+    "access": "public"
   }
 }

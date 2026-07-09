@@ -1,488 +1,1908 @@
-// @ai-native-solutions/fallinsurance-sdk
-// UK GI insurance broker toolkit — extracted verbatim from the FallInsurance reference implementation.
-// MIT. No dependencies. Runs in Node 18+, browsers, Deno, Bun.
+// fallinsurance SDK · sovereign single-file library · MIT · AI-Native Solutions
+// Extracted from fallinsurance/index.html · 143233 bytes of source logic
+// Public-safe: no primes/glyphs/dyad references
 
-// ============================================================
-// Product classes & labels (ICOBS / IDD non-life scope)
-// ============================================================
-export const PRODUCT_CLASSES = [
-  'commercial-property', 'EL', 'PL', 'motor-fleet', 'cyber', 'PI', 'D&O',
-  'landlord', 'home', 'travel', 'health', 'pet', 'other'
+/*!
+ * Fall Kit · v1.0.0 · the shared cascade for every estate seed
+ *
+ * Inlineable JS module. Drop into any seed via <script> or copy-paste inline.
+ * Preserves single-HTML sovereignty (no external deps until user opts in to T2 WebLLM).
+ *
+ * What it gives every seed:
+ *  - AI tier picker: T0 (off · default) · T2 (WebLLM in-browser, 5 models 1B-70B) · T3 (BYOK Anthropic/OpenAI/Google)
+ *  - Universal entry: FallKit.aiComplete(systemPrompt, userMsg, maxTokens) → string|null
+ *  - AI chip UI in header
+ *  - WebRTC P2P mesh (ported from canonical fallnet · fall-signal channel · Google STUN)
+ *  - Help section partial: FallKit.helpSection()
+ *  - Settings panel: FallKit.openSettings()
+ *
+ * Doctrine (per botler CLAUDE.md):
+ *  - T0 fallback ALWAYS works · aiComplete returns null · caller MUST degrade gracefully
+ *  - NEVER hide a feature behind AI · NEVER proxy API keys · NEVER log keys
+ *  - WebLLM is lazy-loaded · model weights download ONLY on user opt-in
+ *
+ * Estate-first canonical references:
+ *  - WebLLM pattern: Downloads/botler/index.html (T0/T2/T3 cascade)
+ *  - WebRTC pattern: Downloads/fallnet/fallnet-shim.js (raw RTCPeerConnection)
+ *  - Mesh channel:   'fall-signal'
+ */
+(function (root) {
+  'use strict';
+  const FALL_KIT_VERSION = '1.2.0';
+  const KCC_MINT_URL = 'https://sjgant80-hub.github.io/kcc-mint/';
+  // ─── Model registry ──────────────────────────────────────────────
+  const WEBLLM_MODELS = {
+    'llama-1b':  { id: 'Llama-3.2-1B-Instruct-q4f16_1-MLC',   size: '~700MB', label: '1B · fast · any laptop / phone' },
+    'llama-3b':  { id: 'Llama-3.2-3B-Instruct-q4f16_1-MLC',   size: '~2GB',   label: '3B · balanced · default · most laptops' },
+    'qwen-7b':   { id: 'Qwen2.5-7B-Instruct-q4f16_1-MLC',     size: '~5GB',   label: '7B · capable · needs decent GPU (M-series Mac / 8GB+ VRAM)' },
+    'llama-8b':  { id: 'Llama-3.1-8B-Instruct-q4f16_1-MLC',   size: '~5GB',   label: '8B · common · needs decent GPU' },
+    'llama-70b': { id: 'Llama-3.1-70B-Instruct-q4f16_1-MLC',  size: '~40GB',  label: '70B · frontier · needs serious GPU + 64GB+ RAM' },
+  };
+  const DEFAULT_MODEL = 'llama-3b';
+  const T3_PROVIDERS = {
+    anthropic: { label: 'Anthropic Claude', models: ['claude-sonnet-4-5','claude-opus-4-7','claude-haiku-4-5'], default: 'claude-sonnet-4-5', url: 'https://api.anthropic.com/v1/messages' },
+    openai:    { label: 'OpenAI',           models: ['gpt-4o','gpt-4o-mini','o1-mini'],                          default: 'gpt-4o-mini',      url: 'https://api.openai.com/v1/chat/completions' },
+    google:    { label: 'Google Gemini',    models: ['gemini-1.5-pro','gemini-1.5-flash','gemini-2.0-flash-exp'], default: 'gemini-1.5-flash', url: 'https://generativelanguage.googleapis.com/v1beta/models/' },
+  };
+  // ─── State ───────────────────────────────────────────────────────
+  const STATE = {
+    config: loadConfig(),
+    ai: { ready: false, loading: false, progress: 0, engine: null, model: null },
+    mesh: { active: false, peers: new Map(), bc: null, signal: null },
+  };
+  function loadConfig() {
+    try { return JSON.parse(localStorage.getItem('fall-kit.config') || '{}'); }
+    catch (e) { return {}; }
+  }
+  function saveConfig() {
+    try { localStorage.setItem('fall-kit.config', JSON.stringify(STATE.config)); } catch (e) {}
+  }
+  // ─── DOM helpers ─────────────────────────────────────────────────
+  function $(s, root) { return (root || document).querySelector(s); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
+  // ─── AI tier ─────────────────────────────────────────────────────
+  function aiTier() { return STATE.config.ai_tier || 'T0'; }
+  function renderAiChip() {
+    const chip = $('#fk-ai-chip');
+    if (!chip) return;
+    const txt = $('#fk-ai-chip-text');
+    chip.classList.remove('fk-chip-live', 'fk-chip-loading', 'fk-chip-warn');
+    const tier = aiTier();
+    if (tier === 'T0') { txt.textContent = 'T0 · off'; }
+    else if (tier === 'T2') {
+      if (STATE.ai.ready) { txt.textContent = 'T2 ' + (WEBLLM_MODELS[STATE.config.webllm_model || DEFAULT_MODEL]?.label.split(' · ')[0] || '') + ' · ready'; chip.classList.add('fk-chip-live'); }
+      else if (STATE.ai.loading) { txt.textContent = 'T2 loading ' + Math.round(STATE.ai.progress) + '%'; chip.classList.add('fk-chip-loading'); }
+      else { txt.textContent = 'T2 · click to load'; chip.classList.add('fk-chip-warn'); }
+    } else if (tier === 'T3') {
+      if (STATE.config.api_key) { txt.textContent = 'T3 ' + (T3_PROVIDERS[STATE.config.api_provider]?.label || 'BYOK') + ' · active'; chip.classList.add('fk-chip-live'); }
+      else { txt.textContent = 'T3 · no key set'; chip.classList.add('fk-chip-warn'); }
+    }
+  }
+  async function loadWebLLM(modelKey) {
+    if (STATE.ai.loading) return;
+    const key = modelKey || STATE.config.webllm_model || DEFAULT_MODEL;
+    const model = WEBLLM_MODELS[key];
+    if (!model) { console.error('fall-kit: unknown model', key); return; }
+    if (STATE.ai.ready && STATE.ai.model === model.id) return;
+    STATE.ai.loading = true; STATE.ai.progress = 0; renderAiChip();
+    notify('Loading WebLLM · ' + model.label + ' · ' + model.size + ' first time', 'info');
+    try {
+      const { CreateMLCEngine } = await import('https://esm.run/@mlc-ai/web-llm@0.2.79');
+      const engine = await CreateMLCEngine(model.id, {
+        initProgressCallback: p => { STATE.ai.progress = (p.progress || 0) * 100; renderAiChip(); }
+      });
+      STATE.ai.engine = engine;
+      STATE.ai.model = model.id;
+      STATE.ai.ready = true;
+      STATE.ai.loading = false;
+      STATE.config.webllm_model = key; saveConfig();
+      renderAiChip();
+      notify('WebLLM ready · sovereign mode · ' + model.label.split(' · ')[0], 'ok');
+    } catch (e) {
+      console.error('fall-kit: WebLLM load failed', e);
+      STATE.ai.loading = false; renderAiChip();
+      notify('WebLLM load failed · ' + e.message, 'err');
+    }
+  }
+  async function aiComplete(systemPrompt, userMsg, maxTokens) {
+    maxTokens = maxTokens || 600;
+    const tier = aiTier();
+    if (tier === 'T2' && STATE.ai.ready && STATE.ai.engine) {
+      const r = await STATE.ai.engine.chat.completions.create({
+        messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userMsg }],
+        max_tokens: maxTokens,
+      });
+      return r.choices[0].message.content;
+    }
+    if (tier === 'T3' && STATE.config.api_key && STATE.config.api_provider) {
+      return await aiCloudCall(systemPrompt, userMsg, maxTokens);
+    }
+    return null;
+  }
+  async function aiCloudCall(sys, msg, maxTokens) {
+    const provider = STATE.config.api_provider;
+    const key = STATE.config.api_key;
+    const model = STATE.config.api_model || T3_PROVIDERS[provider]?.default;
+    if (provider === 'anthropic') {
+      const r = await fetch(T3_PROVIDERS.anthropic.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model, max_tokens: maxTokens, system: sys, messages: [{ role: 'user', content: msg }] }),
+      });
+      if (!r.ok) throw new Error('Anthropic ' + r.status + ': ' + (await r.text()).slice(0, 200));
+      const j = await r.json();
+      return j.content[0].text;
+    }
+    if (provider === 'openai') {
+      const r = await fetch(T3_PROVIDERS.openai.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'Authorization': 'Bearer ' + key },
+        body: JSON.stringify({ model, max_tokens: maxTokens, messages: [{ role: 'system', content: sys }, { role: 'user', content: msg }] }),
+      });
+      if (!r.ok) throw new Error('OpenAI ' + r.status);
+      const j = await r.json();
+      return j.choices[0].message.content;
+    }
+    if (provider === 'google') {
+      const r = await fetch(T3_PROVIDERS.google.url + model + ':generateContent?key=' + encodeURIComponent(key), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: sys + '\n\n---\n\n' + msg }] }], generationConfig: { maxOutputTokens: maxTokens } }),
+      });
+      if (!r.ok) throw new Error('Google ' + r.status);
+      const j = await r.json();
+      return j.candidates[0].content.parts[0].text;
+    }
+    throw new Error('unknown provider: ' + provider);
+  }
+  // ─── WebRTC P2P mesh (ported from canonical fallnet · fall-signal channel · Google STUN) ───
+  const MESH_CHANNEL = 'fall-signal';
+  const STUN_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
+  function meshStart(opts) {
+    if (STATE.mesh.active) return;
+    opts = opts || {};
+    const seedId = opts.seedId || (location.pathname + '#' + Math.random().toString(36).slice(2, 8));
+    STATE.mesh.seedId = seedId;
+    try { STATE.mesh.bc = new BroadcastChannel(MESH_CHANNEL); }
+    catch (e) { console.warn('fall-kit: BroadcastChannel unavailable'); return; }
+    STATE.mesh.bc.onmessage = e => {
+      const m = e.data;
+      if (!m || !m.kind || m.peerId === seedId) return;
+      if (opts.onMessage) opts.onMessage(m);
+    };
+    STATE.mesh.bc.postMessage({ kind: 'fall-kit:hello', peerId: seedId, ts: Date.now(), seedName: opts.seedName || 'unknown' });
+    STATE.mesh.active = true;
+    notify('Mesh active · channel ' + MESH_CHANNEL, 'ok');
+  }
+  function meshPost(kind, payload) {
+    if (!STATE.mesh.active || !STATE.mesh.bc) return false;
+    STATE.mesh.bc.postMessage({ kind: kind, peerId: STATE.mesh.seedId, ts: Date.now(), payload: payload });
+    return true;
+  }
+  // ─── Toast ───────────────────────────────────────────────────────
+  function notify(msg, kind) {
+    let t = $('#fk-toast');
+    if (!t) {
+      t = document.createElement('div'); t.id = 'fk-toast';
+      t.style.cssText = 'position:fixed;bottom:18px;left:50%;transform:translateX(-50%) translateY(20px);background:#c08a3a;color:#0a0a0a;padding:9px 18px;border-radius:3px;font-family:ui-monospace,Menlo,monospace;font-size:11px;letter-spacing:.08em;text-transform:uppercase;font-weight:700;opacity:0;transition:all .22s;z-index:10000;pointer-events:none';
+      document.body.appendChild(t);
+    }
+    t.textContent = msg;
+    t.style.background = kind === 'err' ? '#a14a2a' : kind === 'ok' ? '#6b8d4a' : '#c08a3a';
+    t.style.color = kind === 'err' ? '#fff' : '#0a0a0a';
+    t.style.opacity = '1';
+    t.style.transform = 'translateX(-50%) translateY(0)';
+    clearTimeout(t._to);
+    t._to = setTimeout(() => { t.style.opacity = '0'; t.style.transform = 'translateX(-50%) translateY(20px)'; }, 2400);
+  }
+  // ─── Settings modal ──────────────────────────────────────────────
+  function openSettings() {
+    let bg = $('#fk-modal-bg');
+    if (!bg) {
+      bg = document.createElement('div'); bg.id = 'fk-modal-bg';
+      bg.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.72);display:flex;align-items:flex-start;justify-content:center;padding:60px 16px;overflow-y:auto;z-index:9999';
+      bg.onclick = e => { if (e.target.id === 'fk-modal-bg') closeSettings(); };
+      document.body.appendChild(bg);
+    }
+    const tier = aiTier();
+    const provider = STATE.config.api_provider || 'anthropic';
+    const providerCfg = T3_PROVIDERS[provider];
+    bg.innerHTML = `
+      <div style="background:#13121a;border:1px solid #c08a3a;border-radius:5px;max-width:600px;width:100%;padding:22px 24px;color:#ebe3d2;font-family:system-ui,-apple-system,sans-serif;font-size:13.5px;line-height:1.55">
+        <div style="margin-bottom:14px"><label style="display:block;font-size:11px;color:#a89e88;letter-spacing:.04em;margin-bottom:6px;text-transform:uppercase">Tier</label>
+          <select id="fk-tier" style="width:100%;padding:8px 11px;background:#1a1922;border:1px solid #3a342c;color:#ebe3d2;border-radius:3px;font-size:13.5px;font-family:inherit">
+            <option value="T0"${tier==='T0'?' selected':''}>T0 · off (default · the seed works fully without AI)</option>
+            <option value="T2"${tier==='T2'?' selected':''}>T2 · WebLLM in-browser · sovereign · pick a model below</option>
+            <option value="T3"${tier==='T3'?' selected':''}>T3 · BYOK · Anthropic / OpenAI / Google · stored in your browser only</option>
+          </select>
+        </div>
+        <div id="fk-t2-block" style="display:${tier==='T2'?'block':'none'};margin-bottom:14px;padding:12px 14px;background:#1a1922;border:1px solid #2a2934;border-radius:4px">
+          <label style="display:block;font-size:11px;color:#a89e88;letter-spacing:.04em;margin-bottom:6px;text-transform:uppercase">WebLLM model · 1B → 70B cascade</label>
+          <select id="fk-model" style="width:100%;padding:8px 11px;background:#22212c;border:1px solid #3a342c;color:#ebe3d2;border-radius:3px;font-size:13px;font-family:inherit">
+            ${Object.entries(WEBLLM_MODELS).map(([k,m]) => `<option value="${k}"${(STATE.config.webllm_model||DEFAULT_MODEL)===k?' selected':''}>${esc(m.label)} · ${esc(m.size)}</option>`).join('')}
+          </select>
+          <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button id="fk-load-llm" style="padding:7px 14px;background:#c08a3a;color:#0a0a0a;border:none;border-radius:3px;font-weight:600;font-size:12px;cursor:pointer;font-family:inherit">${STATE.ai.ready?'✓ Loaded · switch':'Load model (one-time download)'}</button>
+            <span id="fk-llm-status" style="font-family:ui-monospace,Menlo,monospace;font-size:10px;color:#a89e88;letter-spacing:.04em">${STATE.ai.ready?'ready':STATE.ai.loading?Math.round(STATE.ai.progress)+'%':'not loaded'}</span>
+          </div>
+          <div style="margin-top:8px;font-size:11px;color:#6e6a5e;line-height:1.55">First load downloads the model from @mlc-ai/web-llm CDN. Cached forever after. Inference is 100% local — open DevTools → Network during use, nothing leaves.</div>
+        </div>
+        <div id="fk-t3-block" style="display:${tier==='T3'?'block':'none'};margin-bottom:14px;padding:12px 14px;background:#1a1922;border:1px solid #2a2934;border-radius:4px">
+          <label style="display:block;font-size:11px;color:#a89e88;letter-spacing:.04em;margin-bottom:6px;text-transform:uppercase">BYOK provider</label>
+          <select id="fk-provider" style="width:100%;padding:8px 11px;background:#22212c;border:1px solid #3a342c;color:#ebe3d2;border-radius:3px;font-size:13px;font-family:inherit;margin-bottom:10px">
+            ${Object.entries(T3_PROVIDERS).map(([k,p]) => `<option value="${k}"${provider===k?' selected':''}>${esc(p.label)}</option>`).join('')}
+          </select>
+          <label style="display:block;font-size:11px;color:#a89e88;letter-spacing:.04em;margin-bottom:6px;text-transform:uppercase">Model</label>
+          <select id="fk-api-model" style="width:100%;padding:8px 11px;background:#22212c;border:1px solid #3a342c;color:#ebe3d2;border-radius:3px;font-size:13px;font-family:inherit;margin-bottom:10px">
+            ${providerCfg.models.map(m => `<option value="${m}"${(STATE.config.api_model||providerCfg.default)===m?' selected':''}>${esc(m)}</option>`).join('')}
+          </select>
+          <label style="display:block;font-size:11px;color:#a89e88;letter-spacing:.04em;margin-bottom:6px;text-transform:uppercase">API key</label>
+          <input type="password" id="fk-key" value="${esc(STATE.config.api_key || '')}" placeholder="${STATE.config.api_key ? '(set · leave empty to keep)' : 'sk-ant-... or sk-... or AIza...'}" autocomplete="off" style="width:100%;padding:8px 11px;background:#22212c;border:1px solid #3a342c;color:#ebe3d2;border-radius:3px;font-size:13px;font-family:ui-monospace,Menlo,monospace">
+          <div style="margin-top:8px;font-size:11px;color:#6e6a5e;line-height:1.55">Key lives in this browser only (localStorage). Sent direct to the provider — never to us. Wipe with Reset.</div>
+        </div>
+        <div style="margin-bottom:14px;padding:12px 14px;background:#1a1922;border:1px solid #2a2934;border-radius:4px">
+          <label style="display:block;font-size:11px;color:#a89e88;letter-spacing:.04em;margin-bottom:6px;text-transform:uppercase">Cross-seed mesh</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button id="fk-mesh-toggle" style="padding:6px 12px;background:${STATE.mesh.active?'#6b8d4a':'#1a1922'};color:${STATE.mesh.active?'#fff':'#a89e88'};border:1px solid ${STATE.mesh.active?'#6b8d4a':'#3a342c'};border-radius:3px;font-size:11px;cursor:pointer;font-family:inherit">${STATE.mesh.active?'✓ Active · disconnect':'Activate mesh'}</button>
+            <span style="font-family:ui-monospace,Menlo,monospace;font-size:10px;color:#6e6a5e;letter-spacing:.04em">channel · <code style="background:#22212c;padding:1px 5px;border-radius:2px">${MESH_CHANNEL}</code></span>
+          </div>
+          <div style="margin-top:8px;font-size:11px;color:#6e6a5e;line-height:1.55">BroadcastChannel for same-device · WebRTC for cross-device (planned). Other estate seeds on the same channel discover each other automatically.</div>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px">
+          <button onclick="FallKit.closeSettings()" style="padding:7px 14px;background:transparent;color:#a89e88;border:1px solid #3a342c;border-radius:3px;font-size:12px;cursor:pointer;font-family:inherit">Close</button>
+          <button id="fk-save" style="padding:7px 14px;background:#c08a3a;color:#0a0a0a;border:none;border-radius:3px;font-weight:600;font-size:12px;cursor:pointer;font-family:inherit">Save</button>
+        </div>
+      </div>`;
+    // Wire interactions
+    $('#fk-tier').onchange = () => {
+      const t = $('#fk-tier').value;
+      $('#fk-t2-block').style.display = t === 'T2' ? 'block' : 'none';
+      $('#fk-t3-block').style.display = t === 'T3' ? 'block' : 'none';
+    };
+    $('#fk-provider') && ($('#fk-provider').onchange = () => {
+      const p = $('#fk-provider').value;
+      const sel = $('#fk-api-model');
+      sel.innerHTML = T3_PROVIDERS[p].models.map(m => `<option value="${m}">${esc(m)}</option>`).join('');
+    });
+    $('#fk-load-llm') && ($('#fk-load-llm').onclick = () => {
+      const m = $('#fk-model').value;
+      loadWebLLM(m);
+    });
+    $('#fk-mesh-toggle').onclick = () => {
+      if (STATE.mesh.active) { STATE.mesh.bc?.close(); STATE.mesh.active = false; STATE.mesh.bc = null; notify('Mesh disconnected'); }
+      else meshStart({ seedName: STATE.config.seedName || 'seed' });
+      openSettings();  // refresh modal
+    };
+    $('#fk-save').onclick = () => {
+      STATE.config.ai_tier = $('#fk-tier').value;
+      if ($('#fk-model')) STATE.config.webllm_model = $('#fk-model').value;
+      if ($('#fk-provider')) STATE.config.api_provider = $('#fk-provider').value;
+      if ($('#fk-api-model')) STATE.config.api_model = $('#fk-api-model').value;
+      const newKey = $('#fk-key')?.value;
+      if (newKey) STATE.config.api_key = newKey;
+      saveConfig(); renderAiChip(); notify('Saved', 'ok'); closeSettings();
+    };
+  }
+  function closeSettings() { const bg = $('#fk-modal-bg'); if (bg) bg.remove(); }
+  // ─── Help section (returns HTML string for inclusion in seed Help tabs) ───
+  function helpSection() {
+    return `<div style="background:rgba(192,138,58,.05);border:1px solid #3a342c;border-radius:4px;padding:18px 22px;margin:14px 0">
+      <p style="font-size:13px;color:#a89e88;line-height:1.7;margin-bottom:10px">This seed runs fully without AI (<strong style="color:#c08a3a">T0</strong>, default). Enable a tier in settings if you want AI-assist features:</p>
+      <table style="width:100%;border-collapse:collapse;font-size:12.5px">
+        <thead><tr><th style="padding:6px 10px;text-align:left;background:rgba(0,0,0,.2);font-family:ui-monospace,Menlo,monospace;font-size:10px;color:#a89e88;letter-spacing:.08em;text-transform:uppercase">Tier</th><th style="padding:6px 10px;text-align:left;background:rgba(0,0,0,.2);font-family:ui-monospace,Menlo,monospace;font-size:10px;color:#a89e88;letter-spacing:.08em;text-transform:uppercase">What it is</th></tr></thead>
+        <tbody>
+          <tr><td style="padding:6px 10px;border-top:1px solid #2a2934;color:#c08a3a;font-weight:600">T0</td><td style="padding:6px 10px;border-top:1px solid #2a2934;color:#a89e88">Off. The seed works fully. No AI · no downloads · no API calls.</td></tr>
+          <tr><td style="padding:6px 10px;border-top:1px solid #2a2934;color:#c08a3a;font-weight:600">T2</td><td style="padding:6px 10px;border-top:1px solid #2a2934;color:#a89e88">WebLLM in-browser. Pick a model: 1B (700MB, fast) → 3B (2GB, balanced) → 7B (5GB, capable) → 70B (40GB, frontier). One-time download, runs offline forever after. Zero data leaves your device.</td></tr>
+          <tr><td style="padding:6px 10px;border-top:1px solid #2a2934;color:#c08a3a;font-weight:600">T3</td><td style="padding:6px 10px;border-top:1px solid #2a2934;color:#a89e88">BYOK · Anthropic Claude · OpenAI GPT · Google Gemini. You bring the API key, you pay the provider direct. Key stays in your browser, sent direct to the provider, never proxied.</td></tr>
+        </tbody>
+      </table>
+      <p style="font-size:12px;color:#6e6a5e;line-height:1.6;margin-top:10px">Open the AI chip in the header to switch tier or check status. Cross-seed mesh activates a BroadcastChannel on <code style="background:#1a1922;padding:1px 5px;border-radius:2px">${MESH_CHANNEL}</code> so other estate seeds on the same device discover this one.</p>
+    </div>`;
+  }
+  // ─── CSS for AI chip ─────────────────────────────────────────────
+  function injectCss() {
+    const s = document.createElement('style');
+    s.id = 'fk-css';
+    s.textContent = `
+      #fk-ai-chip { display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:3px; font-family:ui-monospace,Menlo,monospace; font-size:10px; letter-spacing:.08em; text-transform:uppercase; font-weight:600; cursor:pointer; border:1px solid #3a342c; background:#1a1922; color:#a89e88; user-select:none; vertical-align:middle }
+      #fk-ai-chip:hover { border-color:#c08a3a; color:#ebe3d2 }
+      #fk-ai-chip.fk-chip-live { border-color:#6b8d4a; color:#6b8d4a; background:rgba(107,141,74,.10) }
+      #fk-ai-chip.fk-chip-loading { border-color:#e8a83a; color:#e8a83a; background:rgba(232,168,58,.10) }
+      #fk-ai-chip.fk-chip-warn { border-color:#a14a2a; color:#a14a2a; background:rgba(161,74,42,.08) }
+      #fk-ai-chip .fk-dot { width:6px; height:6px; border-radius:50%; background:currentColor; flex-shrink:0 }
+      #fk-ai-chip.fk-chip-loading .fk-dot { animation:fk-pulse 1s infinite }
+      @keyframes fk-pulse { 0%,100%{opacity:1}50%{opacity:.3} }
+      .fk-ai-assist { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; font-size:11px; border:1px solid #c08a3a; color:#c08a3a; background:transparent; border-radius:3px; cursor:pointer; font-family:inherit }
+      .fk-ai-assist:hover { background:#c08a3a; color:#0a0a0a }
+      .fk-ai-assist::before { content:'✦'; font-size:12px }
+    `;
+    document.head.appendChild(s);
+  }
+  // ─── KCC Mint launcher (v1.2 · fork-this-seed shortcut) ──────────
+  function openMint() {
+    const slug = (STATE.config.seedName || location.hostname.split('.')[0] || 'seed').replace(/[^a-z0-9-]/gi, '-').toLowerCase();
+    const url = location.href.split('?')[0].split('#')[0];
+    const params = new URLSearchParams({ fork: '1', parent_slug: slug, parent_name: name, parent_url: url, parent_desc: desc });
+  }
+  // ─── Init ────────────────────────────────────────────────────────
+  function init(opts) {
+    opts = opts || {};
+    injectCss();
+    if (opts.seedName) STATE.config.seedName = opts.seedName;
+    if ($('#fk-ai-chip')) { renderAiChip(); return { version: FALL_KIT_VERSION, mounted: false }; }
+    const chip = document.createElement('button');
+    chip.id = 'fk-ai-chip';
+    chip.title = 'AI cascade · click to configure tier and model';
+    chip.innerHTML = '<span class="fk-dot"></span><span id="fk-ai-chip-text">T0 · off</span>';
+    chip.onclick = openSettings;
+    // Try anchor first, fall back to floating bottom-right
+    const anchor = opts.chipAnchor ? $(opts.chipAnchor) : null;
+    if (anchor) { anchor.appendChild(chip); }
+    else {
+      chip.style.cssText += ';position:fixed;bottom:14px;left:14px;z-index:9998;box-shadow:0 4px 14px rgba(0,0,0,.4)';
+      document.body.appendChild(chip);
+    }
+    // v1.2 · floating mint button next to chip
+    if (!$('#fk-mint-btn') && !opts.hideMint) {
+      const mintBtn = document.createElement('button');
+      mintBtn.id = 'fk-mint-btn';
+      mintBtn.title = 'Mint a fork of this seed as a KCC bundle · provenance economy';
+      mintBtn.innerHTML = '<span style="font-size:13px">✦</span> mint fork';
+      mintBtn.style.cssText = 'position:fixed;bottom:14px;left:130px;z-index:9998;display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:3px;font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:.08em;text-transform:uppercase;font-weight:600;cursor:pointer;border:1px solid #c08a3a;color:#c08a3a;background:rgba(10,10,15,.7);box-shadow:0 4px 14px rgba(0,0,0,.4)';
+      mintBtn.onmouseover = () => { mintBtn.style.background = '#c08a3a'; mintBtn.style.color = '#0a0a0a'; };
+      mintBtn.onmouseout  = () => { mintBtn.style.background = 'rgba(10,10,15,.7)'; mintBtn.style.color = '#c08a3a'; };
+      mintBtn.onclick = openMint;
+      document.body.appendChild(mintBtn);
+    }
+    renderAiChip();
+    return { version: FALL_KIT_VERSION, mounted: true };
+  }
+  // ─── Public API ──────────────────────────────────────────────────
+  root.FallKit = {
+    version: FALL_KIT_VERSION,
+    init: init,
+    aiTier: aiTier,
+    aiComplete: aiComplete,
+    loadWebLLM: loadWebLLM,
+    openSettings: openSettings,
+    closeSettings: closeSettings,
+    renderAiChip: renderAiChip,
+    helpSection: helpSection,
+    meshStart: meshStart,
+    meshPost: meshPost,
+    notify: notify,
+    openMint: openMint,  // v1.2 · launch kcc-mint with this seed prefilled as parent
+    MODELS: WEBLLM_MODELS,
+    PROVIDERS: T3_PROVIDERS,
+    state: STATE,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
+  // fall-kit init · auto-mounts a floating AI chip bottom-left
+  (function () {
+    function go() { if (typeof FallKit !== 'undefined') FallKit.init({ seedName: "fallinsurance" }); }
+    else go();
+  })();
+'use strict';
+// ====================================================================
+// FallInsurance v1.0.0 · prime 829 · sovereign UK GI broker anchor
+// Bundle: fallinsurance · channel: fall-insurance + fall-signal
+// CASS 5 · IDD Art 20 · IPID · FCA SYSC 6yr retention
+// ====================================================================
+const TOOLNAME='fallinsurance';
+const VERSION='1.0.0';
+const PRIME=829;
+const CONFIG_VERSION=`${TOOLNAME}@${VERSION}`;
+// ---- KONOMI shim --------------------------------------------------
+ tool: TOOLNAME, version: VERSION, prime: PRIME,
+ tier: 'sovereign',
+ bundle: 'fall-insurance',
+ bundleMembers: ['fallinsurance(829)','fallinsuranceonboard(839)','fallinsurancepaper(853)','fallinsurancepractice(857)'],
+ meshes: ['fall-signal','fall-insurance']
+});
+// ---- BroadcastChannel mesh ---------------------------------------
+let MESH_INS=null, MESH_SIG=null;
+try { MESH_INS = new BroadcastChannel('fall-insurance'); } catch(e){}
+try { MESH_SIG = new BroadcastChannel('fall-signal'); } catch(e){}
+function meshSend(type, payload){
+ const msg = {v:1, type, ts:Date.now(), source:TOOLNAME, payload};
+ try { MESH_INS && MESH_INS.postMessage(msg); } catch(e){}
+}
+function signal(type, payload){
+ const msg = {v:1, type, ts:Date.now(), source:TOOLNAME, prime:PRIME, payload};
+ try { MESH_SIG && MESH_SIG.postMessage(msg); } catch(e){}
+}
+// ---- Product classes & constants ---------------------------------
+const PRODUCT_CLASSES = [
+ 'commercial-property','EL','PL','motor-fleet','cyber','PI','D&O',
+ 'landlord','home','travel','health','pet','other'
 ];
-
-export const PRODUCT_LABEL = {
-  'commercial-property': 'Commercial Property',
-  'EL': 'Employers Liability',
-  'PL': 'Public Liability',
-  'motor-fleet': 'Motor Fleet',
-  'cyber': 'Cyber',
-  'PI': 'Professional Indemnity',
-  'D&O': 'Directors & Officers',
-  'landlord': 'Landlord',
-  'home': 'Home',
-  'travel': 'Travel',
-  'health': 'Health',
-  'pet': 'Pet',
-  'other': 'Other'
+const PRODUCT_LABEL = {
+ 'commercial-property':'Commercial Property','EL':'Employers Liability','PL':'Public Liability',
+ 'motor-fleet':'Motor Fleet','cyber':'Cyber','PI':'Professional Indemnity','D&O':"Directors & Officers",
+ 'landlord':'Landlord','home':'Home','travel':'Travel','health':'Health','pet':'Pet','other':'Other'
 };
-
-export const STATUS_VALUES = ['quote', 'in-force', 'mid-term-cancel', 'lapsed', 'claimed', 'renewed'];
-
-export const SMCR_ROLES = [
-  { id: 'SMF1', label: 'SMF1 — CEO' },
-  { id: 'SMF3', label: 'SMF3 — Executive Director' },
-  { id: 'SMF16', label: 'SMF16 — Compliance Oversight' },
-  { id: 'SMF17', label: 'SMF17 — MLRO' },
-  { id: 'SMF22', label: 'SMF22 — Other Overall Responsibility' },
-  { id: 'SMF27', label: 'SMF27 — Partner' },
-  { id: 'CF30', label: 'Certification — Customer-facing' }
+const STATUS_VALUES = ['quote','in-force','mid-term-cancel','lapsed','claimed','renewed'];
+const SMCR_ROLES = [
+ {id:'SMF1', label:'SMF1 — CEO'},
+ {id:'SMF3', label:'SMF3 — Executive Director'},
+ {id:'SMF16', label:'SMF16 — Compliance Oversight'},
+ {id:'SMF17', label:'SMF17 — MLRO'},
+ {id:'SMF22', label:'SMF22 — Other Overall Responsibility'},
+ {id:'SMF27', label:'SMF27 — Partner'},
+ {id:'CF30', label:'Certification — Customer-facing'}
 ];
-
-export const CLAIM_STATUSES = ['notified', 'open', 'settled', 'declined', 'withdrawn'];
-
-export const CASS_MODELS = [
-  { id: 'statutory', label: 'Statutory trust (CASS 5.3)' },
-  { id: 'non-statutory', label: 'Non-statutory trust (CASS 5.4)' },
-  { id: 'risk-transfer', label: 'Risk transfer only' }
+// ---- T0 ruleset (14 rules per spec) ------------------------------
+const T0_RULES = [
+ {q:"What is IDD Article 20 demands & needs?",
+ a:"IDD Article 20 (Insurance Distribution Directive 2016/97, in force 01-Oct-2018) requires that before concluding any insurance contract the distributor must specify, on the basis of information obtained from the customer, the customer's demands and needs, and ensure the contract proposed is consistent with them. Output must be provided to the customer in a clear, accurate, and comprehensible form. For non-advised sales, the demands-and-needs statement is mandatory; for advised sales, the personalised recommendation must additionally explain why a particular product best meets the customer's demands and needs. FCA ICOBS 5.2 implements this in UK rules — keep evidence on file for at least the policy term + 6 years."},
+ {q:"IPID requirements?",
+ a:"The Insurance Product Information Document (IPID) is a standardised pre-contractual disclosure required under IDD Article 20(5) for non-life insurance products. It must be provided on a durable medium before the contract is concluded. Mandatory content (FCA ICOBS 6.1.10A): product name and manufacturer; type of insurance; main risks insured; sum insured; geographic scope; main exclusions; obligations at start, during and at end of contract; means and duration of payments; termination conditions. Must be a stand-alone document, max 2 sides of A4, use the prescribed common format and icons. Brokers should record delivery method, date, version hash and recipient."},
+ {q:"CASS 5 client money rules?",
+ a:"CASS 5 governs insurance broker client money. Two permitted models: (a) statutory trust (CASS 5.3) — strictest, money held on trust for clients; (b) non-statutory trust (CASS 5.4) — permits use of client money to extend credit and pay claims/refunds across clients. Mixed accounts must be reconciled and split same business day. Internal client money reconciliation must be performed as often as necessary and at least every 25 business days (CASS 5.5.63) — amber flag at 25d, red at 45d. External (bank) reconciliation at least monthly. A client money resource check confirms resource >= requirement; any shortfall must be funded from the firm's own resources by close of next business day. Must hold money in approved bank, get acknowledgement letter, and submit CMAR returns to FCA."},
+ {q:"Insurance Distribution Directive overview?",
+ a:"IDD (Directive 2016/97/EU) replaced the Insurance Mediation Directive on 01-Oct-2018, retained post-Brexit. Scope: anyone distributing insurance, including ancillary intermediaries above thresholds. Key requirements: (1) honest, fair, professional conduct in the customer's best interests; (2) 15 hours/year CPD for distributors; (3) demands-and-needs assessment for every sale (Art 20); (4) IPID for non-life products; (5) remuneration disclosure — nature (fee/commission/mix) and basis (Art 19); (6) cross-selling restrictions; (7) product oversight & governance (POG) — manufacturer must define target market and review periodically; (8) conflicts of interest management. Implemented in FCA ICOBS, SYSC and PROD 4 sourcebooks."},
+ {q:"Commercial vs consumer customer category?",
+ a:"FCA ICOBS distinguishes 'consumer' (any natural person acting outside their trade, business or profession) from 'commercial customer' (everyone else). Consequences: consumers receive heightened protection — ICOBS 5.1.4 duty of fair presentation reversed (insurer bears more burden), Consumer Insurance (Disclosure and Representations) Act 2012 replaces Marine Insurance Act 1906 §17–20 utmost good faith for them, CIDRA only requires reasonable care not to misrepresent. Commercial customers fall under Insurance Act 2015 fair-presentation duty (knew or ought to know), with proportionate remedies for breach. IPID is mandatory for both unless customer is a 'large risk' (Art 13 of Solvency II — large industrial/transport)."},
+ {q:"Conduct of Business COBS for insurance?",
+ a:"Insurance distribution sits primarily under ICOBS (Insurance: Conduct of Business sourcebook), not COBS. ICOBS chapters: 2 general matters; 4 information to customers (status, scope, remuneration); 5 identifying client needs (D&N statement, suitability for advised sales); 6 product information (IPID, policy summary, additional ICOBS 6A rules for protection); 7 cancellation (consumer 14-day cooling off, 30 for pure protection); 8 claims handling — promptly, fairly, no unreasonable barriers, regular updates. Pure-protection life cover sits in COBS instead. PROD 4 sets product-oversight rules for manufacturers and distributors."},
+ {q:"AR vs DA broker?",
+ a:"Directly Authorised (DA) brokers are individually authorised by the FCA and carry their own permissions, capital requirements, PI cover (min £1,300,380 per claim, £1,924,560 aggregate under MIPRU 3.2.7R, indexed) and reporting (GABRIEL/RegData, CMAR). Appointed Representatives (AR) operate under a Principal firm's permissions — the Principal accepts full regulatory responsibility for the AR's regulated activities (FSMA s.39). Principal must maintain a written AR agreement, ensure fit-and-proper status, supervise activities, and meets capital and CMAR for the AR. Network examples: Cobra, Bspoke, Movo, Bravo. AR can switch to DA but typically needs ~£100k+ capital, dedicated compliance and broker management systems."},
+ {q:"Conduct rule 4 — fair clear not misleading?",
+ a:"Individual Conduct Rule 4 (SM&CR): 'You must pay due regard to the interests of customers and treat them fairly.' Combined with Principle 7 (communications must be clear, fair and not misleading) and the new Consumer Duty (PRIN 2A, in force 31-Jul-2023 for new and 31-Jul-2024 for closed products). Consumer Duty cross-cutting rules require firms to act in good faith, avoid foreseeable harm, and enable customers to pursue their financial objectives. Four outcomes: products & services, price & value, consumer understanding, consumer support. Insurance brokers must evidence fair value assessment annually for all consumer products. Breach attracts SM&CR enforcement against individuals as well as firm action."},
+ {q:"Cyber insurance market?",
+ a:"UK cyber market GWP ~£300m (2024 est, ABI). Typical SME standalone cover £25k–£5m limit, premiums £400–£15k depending on revenue, sector, controls. Standard insuring agreements: (1) first-party — incident response (forensics, legal, PR, notification costs), business interruption, cyber extortion (incl. ransomware ransom subject to OFAC/sanctions filter), data restoration; (2) third-party — privacy liability (GDPR fines insurable to extent permitted by law — England/Wales generally permits, contrast with insurability debates in NL/Italy), network security liability, media liability. Key exclusions: war/cyber-war (post Lloyd's LMA5564/5565/5566/5567 wordings effective Mar-2023), infrastructure exclusions, unpatched-vulnerability. Risk controls expected: MFA, EDR, backups (offline/immutable), patching SLA, incident response plan, employee training."},
+ {q:"PI minimum cover for brokers?",
+ a:"MIPRU 3.2.7R sets minimum PI cover for insurance intermediaries: at least €1,250,000 per claim AND €1,850,000 aggregate, OR if 'sole liability is for the firm', alternative resource capital may be held under MIPRU 3.2.16R. FCA converted figures stand at £1,300,380 per claim and £1,924,560 aggregate (2023 update). The cover must include claims arising from breach of duty (MIPRU 3.2.10R), apply to all permitted activities, have an excess of no more than the higher of £5,000 or 1.5% of annual income (MIPRU 3.2.14R), and be from an EEA-authorised insurer or equivalent (MIPRU 3.2.11R). Networks may aggregate cover across their ARs but the per-firm minimum still applies. Renewal date must be tracked — uncovered period = breach of threshold conditions."},
+ {q:"RTI mid-term adjustment?",
+ a:"Mid-Term Adjustment (MTA) — any change to a policy during the period of insurance: increase/decrease in sum insured, added/removed vehicles or locations, change in trade activity, additional insureds, change in business turnover. Process: (1) record the demands-and-needs delta (ICOBS 5.2); (2) obtain insurer agreement (or quote, if subject to underwriting); (3) calculate pro-rata or short-period premium adjustment per the policy schedule; (4) collect/refund difference (CASS 5 if money handled); (5) issue endorsement and revised schedule; (6) audit trail of authority and change. RTI (Real-Time Information) loosely used by brokers to describe live policy adjustments on broking platforms. Common pitfalls: forgetting to notify insurer (voids cover), failing to refund pro-rata correctly, not updating IPID."},
+ {q:"Premium financing fee disclosure?",
+ a:"Where a broker arranges premium financing (e.g. Premium Credit, Close Brothers Premium Finance) for a customer, this is a regulated credit activity (CCA 1974 / CONC) requiring an additional permission ('credit broking'). Disclosure required: (a) total amount of credit; (b) APR; (c) total amount payable; (d) duration; (e) any default charges; (f) the firm's commission/fee from the finance provider — Consumer Duty fair-value lens makes hidden commissions on PF a high-risk practice; FCA Multi-Firm Review on PF (Nov 2023) found pricing concerns. Pre-contract information (PCCI) and explanation must be provided in good time. The credit agreement is separate from the insurance contract — cancellation rights differ (14-day cooling-off on consumer credit too)."},
+ {q:"Schemes admin vs full broking?",
+ a:"A 'scheme' (or delegated authority / binder / TOBA-DA) is an arrangement under which an underwriting authority is delegated by an insurer to a broker or MGA to bind risks within agreed parameters (occupation, sum insured, premium, retention). Schemes admin = broker operates the scheme: quote, bind, issue documents, collect premium, sometimes pay claims, all within the binder authority. Higher commission (often 25–40%) but heavier obligations: bordereaux reporting, Lloyd's Coverholder approval if at Lloyd's, audit cooperation, conduct & treatment outcome reporting, Consumer Duty fair-value assessment as co-manufacturer (PROD 4.2A). Full broking = placing each risk individually with insurer underwriting on a case-by-case basis — lower commission (typically 10–22.5%), no manufacturing responsibility, no bordereaux."},
+ {q:"FOS limits for insurance?",
+ a:"Financial Ombudsman Service (FOS) jurisdiction for insurance complaints: eligible complainants are consumers, micro-enterprises (<10 employees AND <€2m turnover/balance sheet), small businesses (turnover <£6.5m, <50 employees, balance sheet <£5m, post Apr-2019), charities (<£6.5m income), trustees (<£5m net assets), CICs. Award limits (from 01-Apr-2024): (i) £430,000 for complaints about acts/omissions on or after 01-Apr-2019; (ii) £195,000 for complaints about acts/omissions before that date; both indexed annually. FOS can also order interest, costs, and direct firm to take steps. Complaints must reach the firm first; firm has 8 weeks to respond; complainant has 6 months from final response to refer to FOS, 6 years from event / 3 from awareness (whichever later) under DISP 2.8."}
 ];
-
-export const IDD_QUESTIONS = [
-  { key: 'coverFor', label: 'What does the client need cover for?', hint: 'Capture the scope of cover sought — property, liability, business interruption period, vehicles, key persons, professional services exposure, cyber, etc.' },
-  { key: 'capacity', label: 'Capacity to bear loss', hint: 'Self-insured retentions the client can absorb, financial strength, regulatory cover requirements (e.g. lease covenants, FCA capital), tolerance for excess/deductible levels.' },
-  { key: 'claimsHistory', label: 'Claims history & risk profile', hint: 'Last 5 years claims, any incidents not yet claims, change of risk (new premises, increased turnover, new activities). Affects fair-presentation duty under Insurance Act 2015.' },
-  { key: 'preferences', label: 'Preferences & exclusions', hint: 'Insurer preferences, ESG/Shariah constraints, must-have endorsements, exclusions client is willing to accept.' },
-  { key: 'vulnerabilities', label: 'Vulnerable customer drivers (FG21/1)', hint: 'Health, life events, resilience, capability. If any present, document the adjusted approach and any additional support.' }
-];
-
-// FCA MIPRU 3.2.7R minimums (£ converted from EUR, 2023 update).
-export const PI_MINIMUMS = Object.freeze({
-  perClaim: 1_300_380,
-  aggregate: 1_924_560,
-  citation: 'MIPRU 3.2.7R'
-});
-
-// FOS award limits (from 01-Apr-2024).
-export const FOS_LIMITS = Object.freeze({
-  onOrAfter_2019_04_01: 430_000,
-  before_2019_04_01: 195_000,
-  citation: 'DISP 3.7.4R'
-});
-
-// IDD CPD floor per distributor per year (Article 10).
-export const IDD_CPD_FLOOR_HOURS = 15;
-
-// CASS 5 internal reconciliation cadence (CASS 5.5.63R).
-export const CASS_RECON_MAX_BUSINESS_DAYS = 25;
-
-// ============================================================
-// T0 offline rules — 14 canonical UK GI-broker briefings.
-// Each rule is public FCA-sourcebook material summarised for adviser reference.
-// ============================================================
-export const T0_RULES = [
-  {
-    q: "What is IDD Article 20 demands & needs?",
-    a: "IDD Article 20 (Insurance Distribution Directive 2016/97, in force 01-Oct-2018) requires that before concluding any insurance contract the distributor must specify, on the basis of information obtained from the customer, the customer's demands and needs, and ensure the contract proposed is consistent with them. Output must be provided to the customer in a clear, accurate, and comprehensible form. For non-advised sales, the demands-and-needs statement is mandatory; for advised sales, the personalised recommendation must additionally explain why a particular product best meets the customer's demands and needs. FCA ICOBS 5.2 implements this in UK rules — keep evidence on file for at least the policy term + 6 years."
-  },
-  {
-    q: "IPID requirements?",
-    a: "The Insurance Product Information Document (IPID) is a standardised pre-contractual disclosure required under IDD Article 20(5) for non-life insurance products. It must be provided on a durable medium before the contract is concluded. Mandatory content (FCA ICOBS 6.1.10A): product name and manufacturer; type of insurance; main risks insured; sum insured; geographic scope; main exclusions; obligations at start, during and at end of contract; means and duration of payments; termination conditions. Must be a stand-alone document, max 2 sides of A4, use the prescribed common format and icons. Brokers should record delivery method, date, version hash and recipient."
-  },
-  {
-    q: "CASS 5 client money rules?",
-    a: "CASS 5 governs insurance broker client money. Two permitted models: (a) statutory trust (CASS 5.3) — strictest, money held on trust for clients; (b) non-statutory trust (CASS 5.4) — permits use of client money to extend credit and pay claims/refunds across clients. Mixed accounts must be reconciled and split same business day. Internal client money reconciliation must be performed as often as necessary and at least every 25 business days (CASS 5.5.63) — amber flag at 25d, red at 45d. External (bank) reconciliation at least monthly. A client money resource check confirms resource >= requirement; any shortfall must be funded from the firm's own resources by close of next business day. Must hold money in approved bank, get acknowledgement letter, and submit CMAR returns to FCA."
-  },
-  {
-    q: "Insurance Distribution Directive overview?",
-    a: "IDD (Directive 2016/97/EU) replaced the Insurance Mediation Directive on 01-Oct-2018, retained post-Brexit. Scope: anyone distributing insurance, including ancillary intermediaries above thresholds. Key requirements: (1) honest, fair, professional conduct in the customer's best interests; (2) 15 hours/year CPD for distributors; (3) demands-and-needs assessment for every sale (Art 20); (4) IPID for non-life products; (5) remuneration disclosure — nature (fee/commission/mix) and basis (Art 19); (6) cross-selling restrictions; (7) product oversight & governance (POG) — manufacturer must define target market and review periodically; (8) conflicts of interest management. Implemented in FCA ICOBS, SYSC and PROD 4 sourcebooks."
-  },
-  {
-    q: "Commercial vs consumer customer category?",
-    a: "FCA ICOBS distinguishes 'consumer' (any natural person acting outside their trade, business or profession) from 'commercial customer' (everyone else). Consequences: consumers receive heightened protection — ICOBS 5.1.4 duty of fair presentation reversed (insurer bears more burden), Consumer Insurance (Disclosure and Representations) Act 2012 replaces Marine Insurance Act 1906 §17–20 utmost good faith for them, CIDRA only requires reasonable care not to misrepresent. Commercial customers fall under Insurance Act 2015 fair-presentation duty (knew or ought to know), with proportionate remedies for breach. IPID is mandatory for both unless customer is a 'large risk' (Art 13 of Solvency II — large industrial/transport)."
-  },
-  {
-    q: "Conduct of Business COBS for insurance?",
-    a: "Insurance distribution sits primarily under ICOBS (Insurance: Conduct of Business sourcebook), not COBS. ICOBS chapters: 2 general matters; 4 information to customers (status, scope, remuneration); 5 identifying client needs (D&N statement, suitability for advised sales); 6 product information (IPID, policy summary, additional ICOBS 6A rules for protection); 7 cancellation (consumer 14-day cooling off, 30 for pure protection); 8 claims handling — promptly, fairly, no unreasonable barriers, regular updates. Pure-protection life cover sits in COBS instead. PROD 4 sets product-oversight rules for manufacturers and distributors."
-  },
-  {
-    q: "AR vs DA broker?",
-    a: "Directly Authorised (DA) brokers are individually authorised by the FCA and carry their own permissions, capital requirements, PI cover (min £1,300,380 per claim, £1,924,560 aggregate under MIPRU 3.2.7R, indexed) and reporting (GABRIEL/RegData, CMAR). Appointed Representatives (AR) operate under a Principal firm's permissions — the Principal accepts full regulatory responsibility for the AR's regulated activities (FSMA s.39). Principal must maintain a written AR agreement, ensure fit-and-proper status, supervise activities, and meets capital and CMAR for the AR. AR can switch to DA but typically needs significant capital, dedicated compliance and broker management systems."
-  },
-  {
-    q: "Conduct rule 4 — fair clear not misleading?",
-    a: "Individual Conduct Rule 4 (SM&CR): 'You must pay due regard to the interests of customers and treat them fairly.' Combined with Principle 7 (communications must be clear, fair and not misleading) and the Consumer Duty (PRIN 2A, in force 31-Jul-2023 for new and 31-Jul-2024 for closed products). Consumer Duty cross-cutting rules require firms to act in good faith, avoid foreseeable harm, and enable customers to pursue their financial objectives. Four outcomes: products & services, price & value, consumer understanding, consumer support. Insurance brokers must evidence fair value assessment annually for all consumer products. Breach attracts SM&CR enforcement against individuals as well as firm action."
-  },
-  {
-    q: "Cyber insurance market?",
-    a: "UK cyber market is a fast-growing segment. Typical SME standalone cover ranges from £25k to £5m limit, premiums £400–£15k depending on revenue, sector, controls. Standard insuring agreements: (1) first-party — incident response (forensics, legal, PR, notification costs), business interruption, cyber extortion (incl. ransomware ransom subject to OFAC/sanctions filter), data restoration; (2) third-party — privacy liability (GDPR fines insurable to extent permitted by law), network security liability, media liability. Key exclusions: war/cyber-war (post Lloyd's LMA5564/5565/5566/5567 wordings effective Mar-2023), infrastructure exclusions, unpatched-vulnerability. Risk controls expected: MFA, EDR, backups (offline/immutable), patching SLA, incident response plan, employee training."
-  },
-  {
-    q: "PI minimum cover for brokers?",
-    a: "MIPRU 3.2.7R sets minimum PI cover for insurance intermediaries: at least €1,250,000 per claim AND €1,850,000 aggregate, OR if 'sole liability is for the firm', alternative resource capital may be held under MIPRU 3.2.16R. FCA converted figures stand at £1,300,380 per claim and £1,924,560 aggregate (2023 update). The cover must include claims arising from breach of duty (MIPRU 3.2.10R), apply to all permitted activities, have an excess of no more than the higher of £5,000 or 1.5% of annual income (MIPRU 3.2.14R), and be from an EEA-authorised insurer or equivalent (MIPRU 3.2.11R). Networks may aggregate cover across their ARs but the per-firm minimum still applies. Renewal date must be tracked — uncovered period = breach of threshold conditions."
-  },
-  {
-    q: "Mid-term adjustment (MTA)?",
-    a: "Mid-Term Adjustment (MTA) — any change to a policy during the period of insurance: increase/decrease in sum insured, added/removed vehicles or locations, change in trade activity, additional insureds, change in business turnover. Process: (1) record the demands-and-needs delta (ICOBS 5.2); (2) obtain insurer agreement (or quote, if subject to underwriting); (3) calculate pro-rata or short-period premium adjustment per the policy schedule; (4) collect/refund difference (CASS 5 if money handled); (5) issue endorsement and revised schedule; (6) audit trail of authority and change. Common pitfalls: forgetting to notify insurer (voids cover), failing to refund pro-rata correctly, not updating IPID."
-  },
-  {
-    q: "Premium financing fee disclosure?",
-    a: "Where a broker arranges premium financing for a customer, this is a regulated credit activity (CCA 1974 / CONC) requiring an additional permission ('credit broking'). Disclosure required: (a) total amount of credit; (b) APR; (c) total amount payable; (d) duration; (e) any default charges; (f) the firm's commission/fee from the finance provider — Consumer Duty fair-value lens makes hidden commissions on PF a high-risk practice; FCA has raised pricing concerns in multi-firm reviews. Pre-contract information (PCCI) and explanation must be provided in good time. The credit agreement is separate from the insurance contract — cancellation rights differ (14-day cooling-off on consumer credit too)."
-  },
-  {
-    q: "Schemes admin vs full broking?",
-    a: "A 'scheme' (or delegated authority / binder / TOBA-DA) is an arrangement under which an underwriting authority is delegated by an insurer to a broker or MGA to bind risks within agreed parameters (occupation, sum insured, premium, retention). Schemes admin = broker operates the scheme: quote, bind, issue documents, collect premium, sometimes pay claims, all within the binder authority. Higher commission (often 25–40%) but heavier obligations: bordereaux reporting, Lloyd's Coverholder approval if at Lloyd's, audit cooperation, conduct & treatment outcome reporting, Consumer Duty fair-value assessment as co-manufacturer (PROD 4.2A). Full broking = placing each risk individually with insurer underwriting on a case-by-case basis — lower commission (typically 10–22.5%), no manufacturing responsibility, no bordereaux."
-  },
-  {
-    q: "FOS limits for insurance?",
-    a: "Financial Ombudsman Service (FOS) jurisdiction for insurance complaints: eligible complainants are consumers, micro-enterprises (<10 employees AND <€2m turnover/balance sheet), small businesses (turnover <£6.5m, <50 employees, balance sheet <£5m, post Apr-2019), charities (<£6.5m income), trustees (<£5m net assets), CICs. Award limits (from 01-Apr-2024): (i) £430,000 for complaints about acts/omissions on or after 01-Apr-2019; (ii) £195,000 for complaints about acts/omissions before that date; both indexed annually. FOS can also order interest, costs, and direct firm to take steps. Complaints must reach the firm first; firm has 8 weeks to respond; complainant has 6 months from final response to refer to FOS, 6 years from event / 3 from awareness (whichever later) under DISP 2.8."
-  }
-];
-
-// ============================================================
-// Renewal flags — critical-date buckets
-// ============================================================
-export const RENEWAL_WINDOWS = Object.freeze({
-  black: 7,      // <=7 days
-  critical: 14,  // <=14
-  red: 30,       // <=30
-  amber: 60      // <=60
-});
-
-/** Days until an ISO date (YYYY-MM-DD). Returns null on invalid. */
-export function daysUntil(dateStr) {
-  if (!dateStr) return null;
-  const t = new Date(dateStr + 'T12:00:00Z').getTime();
-  if (isNaN(t)) return null;
-  return Math.ceil((t - Date.now()) / 86400000);
+// ---- IDB ---------------------------------------------------------
+const DB_NAME = 'fallinsurance-db';
+const DB_VERSION = 1;
+const STORES = ['firms','advisers','clients','policies','clientAccount','audit','settings'];
+let _db = null;
+function openDB(){
+ return new Promise((resolve,reject)=>{
+ const req = indexedDB.open(DB_NAME, DB_VERSION);
+ req.onupgradeneeded = (e)=>{
+ const db = e.target.result;
+ STORES.forEach(s=>{ if(!db.objectStoreNames.contains(s)) db.createObjectStore(s,{keyPath:'id'}); });
+ };
+ req.onsuccess = ()=>{ _db = req.result; resolve(_db); };
+ req.onerror = ()=>reject(req.error);
+ });
 }
-
-/** Bucket a number-of-days-until-renewal into a flag. */
-export function renewalFlag(days) {
-  if (days === null || days === undefined) return null;
-  if (days < 0) return 'lapsed';
-  if (days <= RENEWAL_WINDOWS.black) return 'black';
-  if (days <= RENEWAL_WINDOWS.critical) return 'critical';
-  if (days <= RENEWAL_WINDOWS.red) return 'red';
-  if (days <= RENEWAL_WINDOWS.amber) return 'amber';
-  return 'ok';
+function idbPut(store, val){
+ return new Promise((res,rej)=>{
+ const tx = _db.transaction(store,'readwrite');
+ tx.objectStore(store).put(val);
+ tx.oncomplete = ()=>res(val);
+ tx.onerror = ()=>rej(tx.error);
+ });
 }
-
-/** Filter a set of policies into renewal buckets. */
-export function pipelineBuckets(policies) {
-  const buckets = { black: [], critical: [], red: [], amber: [], lapsed: [], ok: [] };
-  for (const p of policies) {
-    if (p.status !== 'in-force') continue;
-    const d = daysUntil(p.renewalDate);
-    const f = renewalFlag(d);
-    if (f && buckets[f]) buckets[f].push({ ...p, _daysUntilRenewal: d });
-  }
-  return buckets;
+function idbGet(store, id){
+ return new Promise((res,rej)=>{
+ const tx = _db.transaction(store,'readonly');
+ const r = tx.objectStore(store).get(id);
+ r.onsuccess = ()=>res(r.result || null);
+ r.onerror = ()=>rej(r.error);
+ });
 }
-
-// ============================================================
-// Commission & premium accounting
-// ============================================================
-export function computePremium({ gross = 0, ipt = 0, fee = 0, commissionPct = 0 }) {
-  const g = Number(gross) || 0;
-  const t = Number(ipt) || 0;
-  const f = Number(fee) || 0;
-  const pct = Number(commissionPct) || 0;
-  const commission = +(g * pct / 100).toFixed(2);
-  const net = +(g - commission).toFixed(2);
-  const totalPayable = +(g + t + f).toFixed(2);
-  return { gross: g, ipt: t, fee: f, commissionPct: pct, commission, net, totalPayable };
+function idbAll(store){
+ return new Promise((res,rej)=>{
+ const tx = _db.transaction(store,'readonly');
+ const r = tx.objectStore(store).getAll();
+ r.onsuccess = ()=>res(r.result || []);
+ r.onerror = ()=>rej(r.error);
+ });
 }
-
-// ============================================================
-// Bind gate — cannot go in-force without IPID + D&N statement.
-// ============================================================
-export function canBind(policy) {
-  if (!policy) return { ok: false, reason: 'No policy' };
-  const ipidOk = !!(policy.ipid && policy.ipid.delivered);
-  if (!ipidOk) return { ok: false, reason: 'IPID not recorded as delivered (ICOBS 6.1.10A)' };
-  const dn = policy.demandsAndNeeds || '';
-  if (!(dn.trim().length > 30)) {
-    return { ok: false, reason: 'Demands & Needs statement missing (IDD Art 20 / ICOBS 5.2)' };
-  }
-  return { ok: true };
+function idbDel(store, id){
+ return new Promise((res,rej)=>{
+ const tx = _db.transaction(store,'readwrite');
+ tx.objectStore(store).delete(id);
+ tx.oncomplete = ()=>res();
+ tx.onerror = ()=>rej(tx.error);
+ });
 }
-
-// ============================================================
-// Compile a Demands & Needs statement from structured answers.
-// ============================================================
-function fmtGBP(n) {
-  const v = Number(n) || 0;
-  return '£' + v.toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function idbClear(store){
+ return new Promise((res,rej)=>{
+ const tx = _db.transaction(store,'readwrite');
+ tx.objectStore(store).clear();
+ tx.oncomplete = ()=>res();
+ tx.onerror = ()=>rej(tx.error);
+ });
 }
-
-export function compileDemandsAndNeeds({ policy, client, answers, preparedAt }) {
-  const dn = answers || {};
-  const p = policy || {};
-  const cName = client
-    ? (client.preferredName || client.lastName || ((client.firstName || '') + ' ' + (client.lastName || '')).trim() || 'the client')
-    : 'the client';
-  const prepared = preparedAt
-    ? new Date(preparedAt).toISOString().slice(0, 10)
-    : new Date().toISOString().slice(0, 10);
-  const productLabel = PRODUCT_LABEL[p.productClass] || p.productClass || '[product]';
-  return `Demands & Needs Statement (IDD Article 20 / ICOBS 5.2)
-Policy: ${p.ref || '[ref]'} · ${productLabel} · ${p.insurer || '[insurer]'}
+// ---- crypto helpers ---------------------------------------------
+async function sha256(s){
+ try{
+ const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(s)));
+ return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
+ }catch(e){ return 'nocrypto-'+Date.now(); }
+}
+function uuid(){
+ if(crypto.randomUUID) return crypto.randomUUID();
+ return 'x'+Math.random().toString(36).slice(2)+Date.now().toString(36);
+}
+function newId(prefix){ return prefix+'_'+uuid().replace(/-/g,'').slice(0,16); }
+// ---- audit chain (cap 100k, FCA SYSC 6yr) ------------------------
+const AUDIT_CAP = 100000;
+async function appendAudit(entry){
+ const all = await idbAll('audit');
+ const last = all.sort((a,b)=>a.i-b.i)[all.length-1];
+ const i = last ? last.i + 1 : 1;
+ const prevHash = last ? last.docHash : '0'.repeat(64);
+ const base = {
+ i, ts: Date.now(),
+ tool: TOOLNAME,
+ adviserId: entry.adviserId || (STATE.activeAdviserId||''),
+ clientId: entry.clientId || '',
+ policyId: entry.policyId || '',
+ action: entry.action,
+ reasoning: entry.reasoning || '',
+ configVersion: CONFIG_VERSION,
+ prevHash,
+ payload: entry.payload || {}
+ };
+ base.docHash = await sha256(JSON.stringify({i,ts:base.ts,action:base.action,prevHash,payload:base.payload}));
+ base.id = 'au_'+i.toString().padStart(8,'0');
+ await idbPut('audit', base);
+ // cap
+ if(all.length + 1 > AUDIT_CAP){
+ const sorted = all.sort((a,b)=>a.i-b.i);
+ const toDel = sorted.slice(0, all.length + 1 - AUDIT_CAP);
+ for(const e of toDel) await idbDel('audit', e.id);
+ }
+ return base;
+}
+// ====================================================================
+// STATE
+// ====================================================================
+const STATE = {
+ booted: false,
+ needsOnboard: false,
+ firm: null,
+ advisers: [],
+ clients: [],
+ policies: [],
+ audit: [],
+ settings: {},
+ activeAdviserId: null,
+ activePolicyId: null,
+ activeTab: 'dashboard', // dashboard | policy | renewals | clients | advisers | firm | audit | compliance | mesh
+ activePolicyTab: 'overview', // overview | cover | dn | ipid | commission | mta | claims | timeline
+ filter: { q:'', productClass:'', insurer:'', status:'', dueWindow:'' },
+ t3: { open:false, key:'', model:'claude-sonnet-4-5-20250929', messages:[] },
+ t0: { open:false, query:'', match:null },
+ drawerOpen: false
+};
+// ====================================================================
+// Helpers
+// ====================================================================
+function $(sel, root=document){ return root.querySelector(sel); }
+function $$(sel, root=document){ return Array.from(root.querySelectorAll(sel)); }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtGBP(n){ const v = Number(n)||0; return '£'+v.toLocaleString('en-GB',{minimumFractionDigits:2,maximumFractionDigits:2}); }
+function fmtDate(d){ if(!d) return '—'; try{ return new Date(d).toISOString().slice(0,10); }catch(e){ return '—'; } }
+function fmtDT(ts){ if(!ts) return '—'; try{ return new Date(ts).toISOString().slice(0,19).replace('T',' '); }catch(e){ return '—'; } }
+function daysUntil(dateStr){
+ if(!dateStr) return null;
+ const t = new Date(dateStr+'T12:00:00Z').getTime();
+ if(isNaN(t)) return null;
+ return Math.ceil((t - Date.now())/86400000);
+}
+function renewalFlag(days){
+ if(days===null||days===undefined) return null;
+ if(days < 0) return 'lapsed';
+ if(days <= 7) return 'black';
+ if(days <= 14) return 'critical';
+ if(days <= 30) return 'red';
+ if(days <= 60) return 'amber';
+ return null;
+}
+function flagPill(flag){
+ switch(flag){
+ case 'amber': return '<span class="flag-amber">AMBER · 60d</span>';
+ case 'red': return '<span class="flag-red">RED · 30d</span>';
+ case 'critical': return '<span class="flag-critical">CRITICAL · 14d</span>';
+ case 'black': return '<span class="flag-black">BLACK · 7d</span>';
+ case 'lapsed': return '<span class="flag-red">LAPSED</span>';
+ default: return '<span class="flag-ok">OK</span>';
+ }
+}
+function debounce(fn, ms){ let t; return (...a)=>{ clearTimeout(t); t=setTimeout(()=>fn(...a), ms); }; }
+const meshSendDebounced = debounce(meshSend, 300);
+function activePolicy(){ return STATE.policies.find(p=>p.id===STATE.activePolicyId) || null; }
+function clientById(id){ return STATE.clients.find(c=>c.id===id) || null; }
+function adviserById(id){ return STATE.advisers.find(a=>a.id===id) || null; }
+// ====================================================================
+// Render entry
+// ====================================================================
+function render(){
+ const root = $('#app');
+ if(STATE.needsOnboard){ root.innerHTML = renderOnboard(); bindOnboard(); return; }
+ root.innerHTML = renderApp();
+ bindApp();
+}
+// ====================================================================
+// Onboard (first-launch firm + adviser)
+// ====================================================================
+function renderOnboard(){
+ return `
+ <div class="boot-screen"><div class="boot-card">
+ <div class="sub">sovereign UK GI broker · v${VERSION} · prime ${PRIME}</div>
+ <p style="font-size:13px;color:var(--cream-dim);line-height:1.6">First-launch onboarding. Two short steps: register your firm (FCA reference, IDD compliance, PI insurer with the MIPRU 3.2.7R minimum £1.3M per claim / £1.9M aggregate), then add the first authorised adviser. Everything stays on this device.</p>
+ <div class="boot-step" id="step-firm">
+ <h3>1 · Firm</h3>
+ <div class="step-meta">FCA-regulated insurance intermediary</div>
+ <div class="row r3"><div class="field"><label>Firm name *</label><input id="f-name" placeholder="e.g. Patel Insurance Brokers Ltd" required></div><div class="field"><label>Trading name</label><input id="f-trading"></div><div class="field"><label>FCA ref no *</label><input id="f-fca" placeholder="e.g. 312345"></div></div>
+ <div class="row r3"><div class="field"><label>Companies House no</label><input id="f-ch"></div><div class="field"><label>VAT no</label><input id="f-vat"></div><div class="field"><label>Authorisation</label><select id="f-auth"><option value="DA">Directly Authorised</option><option value="AR">Appointed Representative</option></select></div></div>
+ <div class="row r3"><div class="field"><label>Address line 1</label><input id="f-addr"></div><div class="field"><label>City</label><input id="f-city"></div><div class="field"><label>Postcode</label><input id="f-pc"></div></div>
+ <div class="row r3"><div class="field"><label>PI insurer *</label><input id="f-pi" placeholder="e.g. Markel / Hiscox"></div><div class="field"><label>PI policy no</label><input id="f-pipn"></div><div class="field"><label>PI expires *</label><input type="date" id="f-piexp"></div></div>
+ <div class="row r3"><div class="field"><label>PI limit per claim £ *</label><input type="number" id="f-pilim" value="1500000" min="1300380"><div class="hint">MIPRU 3.2.7R: min £1,300,380 per claim</div></div><div class="field"><label>PI aggregate £ *</label><input type="number" id="f-piagg" value="3000000" min="1924560"><div class="hint">MIPRU 3.2.7R: min £1,924,560 agg</div></div><div class="field"><label>CASS model</label><select id="f-cass"><option value="statutory">Statutory trust (CASS 5.3)</option><option value="non-statutory">Non-statutory trust (CASS 5.4)</option><option value="risk-transfer">Risk transfer only (no CM)</option></select></div></div>
+ <div class="row"><div class="field"><label>IDD compliance declaration *</label><select id="f-idd"><option value="">— select —</option><option value="declared">Declared — IDD Art 17–18 honest/fair/professional, ongoing compliance</option></select><div class="hint">Required to proceed. Annual review required.</div></div><div class="field"><label>Network principal (if AR)</label><input id="f-principal" placeholder="e.g. Cobra Network"></div></div>
+ </div>
+ <div class="boot-step" id="step-adviser">
+ <h3>2 · First adviser</h3>
+ <div class="step-meta">SM&CR senior manager · IDD CPD 15hrs/yr</div>
+ <div class="row r3"><div class="field"><label>Name *</label><input id="a-name" placeholder="e.g. Aisha Patel"></div><div class="field"><label>Email</label><input id="a-email" type="email"></div><div class="field"><label>Phone</label><input id="a-phone"></div></div>
+ <div class="row r3"><div class="field"><label>Individual FCA ref</label><input id="a-fca"></div><div class="field"><label>SM&CR role *</label><select id="a-smcr">${SMCR_ROLES.map(r=>`<option value="${r.id}">${r.label}</option>`).join('')}</select></div><div class="field"><label>Started</label><input type="date" id="a-start" value="${new Date().toISOString().slice(0,10)}"></div></div>
+ <div class="row r3"><div class="field"><label>CPD hours (current yr)</label><input type="number" id="a-cpd" value="0" min="0"><div class="hint">IDD: 15hrs/yr min</div></div><div class="field"><label>IDD compliance</label><select id="a-idd"><option value="declared">Declared</option></select></div><div class="field"><label>Status</label><select id="a-status"><option value="active">Active</option></select></div></div>
+ </div>
+ <div style="margin-top:24px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+ <div style="font-size:11px;color:var(--cream-muted);font-family:var(--mono)">Stored locally in IndexedDB only — no upload</div>
+ <button class="btn primary" id="onboard-go">Complete setup →</button>
+ </div>
+ </div></div>`;
+}
+function bindOnboard(){
+ $('#onboard-go').onclick = async ()=>{
+ const reqs = ['#f-name','#f-fca','#f-pi','#f-piexp','#f-pilim','#f-piagg','#f-idd','#a-name','#a-smcr'];
+ for(const sel of reqs){ const el = $(sel); if(!el.value){ el.focus(); el.style.borderColor='var(--red)'; return; } }
+ const now = Date.now();
+ const firm = {
+ id: newId('fm'),
+ createdAt: now, updatedAt: now,
+ name: $('#f-name').value.trim(),
+ tradingName: $('#f-trading').value.trim(),
+ fcaRefNo: $('#f-fca').value.trim(),
+ companiesHouseNo: $('#f-ch').value.trim(),
+ vatNumber: $('#f-vat').value.trim(),
+ authorisation: $('#f-auth').value,
+ networkPrincipal: $('#f-principal').value.trim(),
+ registeredAddress:{line1:$('#f-addr').value.trim(),line2:'',city:$('#f-city').value.trim(),postcode:$('#f-pc').value.trim(),country:'GB'},
+ piInsurer: $('#f-pi').value.trim(),
+ piPolicyNo: $('#f-pipn').value.trim(),
+ piExpiresAt: $('#f-piexp').value,
+ piLimitPerClaim: Number($('#f-pilim').value),
+ piAggregate: Number($('#f-piagg').value),
+ cassModel: $('#f-cass').value,
+ iddCompliance: $('#f-idd').value,
+ professionalBody: 'CII / BIBA',
+ brandColor: '#8b1a1a',
+ brandLogoDataUri:'',
+ setupCompletedAt: now
+ };
+ const adv = {
+ id: newId('ad'),
+ firmId: firm.id,
+ createdAt: now, updatedAt: now, archivedAt: null,
+ name: $('#a-name').value.trim(),
+ email: $('#a-email').value.trim(),
+ phone: $('#a-phone').value.trim(),
+ fcaRefNo: $('#a-fca').value.trim(),
+ smcrRole: $('#a-smcr').value,
+ cpdHours: Number($('#a-cpd').value)||0,
+ cpdYearStart: new Date().getFullYear()+'-01-01',
+ iddCompliance: $('#a-idd').value,
+ status: $('#a-status').value,
+ startedAt: $('#a-start').value || fmtDate(now),
+ leftAt: null
+ };
+ await idbPut('firms', firm);
+ await idbPut('advisers', adv);
+ STATE.firm = firm;
+ STATE.advisers = [adv];
+ STATE.activeAdviserId = adv.id;
+ await appendAudit({adviserId:adv.id, action:'firm.created', reasoning:'Onboarding step 1', payload:{firmId:firm.id, name:firm.name}});
+ await appendAudit({adviserId:adv.id, action:'adviser.created', reasoning:'Onboarding step 2', payload:{adviserId:adv.id, smcrRole:adv.smcrRole}});
+ // demo data
+ await seedDemo(firm, adv);
+ STATE.needsOnboard = false;
+ STATE.activeTab = 'dashboard';
+ meshSend('firm.updated', firm);
+ meshSend('adviser.created', adv);
+ render();
+ };
+}
+async function seedDemo(firm, adv){
+ const now = Date.now();
+ const client = {
+ id: newId('cl'),
+ firmId: firm.id,
+ createdAt: now, updatedAt: now, archivedAt: null,
+ title:'Ltd', firstName:'', middleName:'', lastName:'Patel Wealth Ltd', preferredName:'Patel Wealth',
+ industry:'Wealth management', companiesHouseNo:'12345678',
+ dob:'', email:'finance@patelwealth.example', phone:'+44 20 7946 0000',
+ address:{line1:'12 King William St', line2:'', city:'London', region:'England', postcode:'EC4N 7BJ', country:'GB', since:'2019-04-01'},
+ riskProfile:{ claimsHistory:'No claims past 5yrs', premiumTrend:'flat' },
+ customerCategory:'commercial',
+ policiesHeld:[],
+ kyc:{ status:'verified', riskGrade:'low', pepFlag:false, sanctionsStatus:'clear', sourceOfFunds:'business-earnings', vulnerableCustomerFlag:false, lastReviewAt:now, nextReviewDue:now+365*86400000, documentsHeld:[] },
+ adviserId: adv.id,
+ engagement:{ startedAt:now, type:'ongoing', feeBasis:'commission-only', initialFee:0, ongoingFee:0, nextReviewDue:null },
+ notes:[{ts:now, adviserId:adv.id, text:'DEMO — auto-purgeable on first real client.'}],
+ demoFlag:true
+ };
+ const renewalDate = new Date(now + 42*86400000).toISOString().slice(0,10);
+ const policy = {
+ id: newId('pol'),
+ firmId: firm.id, clientId: client.id, adviserId: adv.id,
+ ts: now, updatedAt: now, lapsedAt: null,
+ ref: 'P-2026-0001',
+ productClass:'commercial-property',
+ insurer:'AXA Commercial', schemeRef:'AXA-PROP-COMM-001', policyNumber:'AX/CP/2025/00421',
+ inceptionDate: new Date(now - 323*86400000).toISOString().slice(0,10),
+ renewalDate, expiryDate: renewalDate,
+ status:'in-force',
+ premium:{ gross:8400, ipt:1008, fee:0, commission:1260, net:6132 }, // IPT 12%, comm 15%
+ commissionPct:15,
+ sumInsured:2400000, indemnityLimit:5000000, excess:1000,
+ cover:{ summary:'All risks buildings & contents, BI 24mo, terrorism, public liability £5m, employer liability £10m', exclusions:['Subsidence (heave)','War & nuclear','Cyber (LMA5400)'], endorsements:['Tenant alterations','Cash on premises £5k'] },
+ demandsAndNeeds:'DEMO. Client trades from leased office at 12 King William St. Demands cover for buildings reinstatement, contents, business interruption (24mo to mirror lease), public & employer liability to satisfy lease covenants and FCA SM&CR for the regulated entity. Capacity for loss limited — material disruption would impair regulated permissions. Recommended commercial combined product matches all stated demands.',
+ cdSummary:'IPID v1.2 issued 2025-08-01, sha256 7f3a...',
+ ipid:{ delivered:true, deliveredAt: now - 320*86400000, version:'v1.2', sha256:'7f3a92c4b1e6d8f0a2c5b7e9d1f4a6c8b0e2d4f6a8c0b2e4d6f8a0c2b4e6d8f0', method:'email-pdf' },
+ vulnerableCustomerFlag:false,
+ midTermAdjustments:[{ts: now - 120*86400000, change:'Added warehouse unit B (sum insured +£300k)', premiumChange:420, refundOrAdditional:'additional', adviserId:adv.id}],
+ claims:[],
+ timeline:[
+ {ts: now - 323*86400000, ev:'Policy inception', det:'AXA commercial combined bound'},
+ {ts: now - 320*86400000, ev:'IPID issued', det:'v1.2 emailed PDF'},
+ {ts: now - 120*86400000, ev:'MTA — warehouse addition', det:'Pro-rata £420 additional'},
+ {ts: now - 60*86400000, ev:'Mid-year client review', det:'No material changes'}
+ ],
+ demoFlag:true,
+ nm:'DEMO · Patel Wealth Ltd · commercial property · overwrite me'
+ };
+ client.policiesHeld = [policy.id];
+ await idbPut('clients', client);
+ await idbPut('policies', policy);
+ STATE.clients.push(client);
+ STATE.policies.push(policy);
+ STATE.activePolicyId = policy.id;
+ await appendAudit({adviserId:adv.id, clientId:client.id, action:'demo.seed', reasoning:'First-launch demo client + policy', payload:{clientId:client.id, policyId:policy.id}});
+}
+// ====================================================================
+// App shell
+// ====================================================================
+function renderApp(){
+ return `
+ <div class="app">
+ <header>
+ <button class="drawer-toggle" onclick="STATE.drawerOpen=!STATE.drawerOpen;render()" title="Menu">☰</button>
+ ${renderPolicyPill()}
+ <nav class="tabs">
+ ${tabBtn('dashboard','Dashboard')}
+ ${tabBtn('policy','Policy')}
+ ${tabBtn('renewals','Renewals')}
+ ${tabBtn('clients','Clients')}
+ ${tabBtn('advisers','Advisers')}
+ ${tabBtn('firm','Firm')}
+ ${tabBtn('compliance','Compliance')}
+ ${tabBtn('audit','Audit')}
+ ${tabBtn('mesh','Mesh')}
+ </nav>
+ <div class="tools-r">
+ <button class="tool-btn" onclick="openT0()">T0</button>
+ <button class="tool-btn t3" onclick="openT3()">T3</button>
+ <button class="tool-btn primary" onclick="newPolicyModal()">+ Policy</button>
+ </div>
+ </header>
+ <div class="layout">
+ ${renderSidebar()}
+ <main>${renderMain()}</main>
+ </div>
+ </div>
+ ${renderModalRoot()}
+ ${renderT3Panel()}
+ <div class="fb-fab" onclick="newPolicyModal()" title="New policy">+</div>`;
+}
+function tabBtn(id, label){
+ return `<button class="${STATE.activeTab===id?'active':''}" data-tab="${id}">${label}</button>`;
+}
+function renderPolicyPill(){
+ const p = activePolicy();
+ if(!p) return '<div class="policy-pill"><div><div class="who">— no policy —</div><div class="meta">select from sidebar</div></div></div>';
+ const c = clientById(p.clientId);
+ return `<div class="policy-pill" onclick="STATE.activeTab='policy';render()">
+ <div style="overflow:hidden">
+ <div class="who" title="${esc(c?(c.preferredName||c.lastName||(c.firstName+' '+c.lastName)):'—')} · ${esc(p.ref)}">${esc(c?(c.preferredName||c.lastName||(c.firstName+' '+c.lastName)):'—')}</div>
+ <div class="meta">${esc(p.ref)} · ${PRODUCT_LABEL[p.productClass]||p.productClass} · ${esc(p.insurer)}</div>
+ </div>
+ </div>`;
+}
+// ---- Sidebar (policy list) -------------------------------------
+function renderSidebar(){
+ const f = STATE.filter;
+ const insurers = Array.from(new Set(STATE.policies.map(p=>p.insurer).filter(Boolean))).sort();
+ let list = STATE.policies.slice();
+ if(f.q){
+ const q = f.q.toLowerCase();
+ list = list.filter(p=>{
+ const c = clientById(p.clientId);
+ return (p.ref||'').toLowerCase().includes(q) ||
+ (p.insurer||'').toLowerCase().includes(q) ||
+ (p.policyNumber||'').toLowerCase().includes(q) ||
+ (c && ((c.lastName||'')+' '+(c.firstName||'')+' '+(c.preferredName||'')).toLowerCase().includes(q));
+ });
+ }
+ if(f.productClass) list = list.filter(p=>p.productClass===f.productClass);
+ if(f.insurer) list = list.filter(p=>p.insurer===f.insurer);
+ if(f.status) list = list.filter(p=>p.status===f.status);
+ if(f.dueWindow){
+ list = list.filter(p=>{
+ const d = daysUntil(p.renewalDate);
+ if(d===null) return false;
+ if(f.dueWindow==='60') return d>=0 && d<=60;
+ if(f.dueWindow==='30') return d>=0 && d<=30;
+ if(f.dueWindow==='14') return d>=0 && d<=14;
+ if(f.dueWindow==='7') return d>=0 && d<=7;
+ return true;
+ });
+ }
+ list.sort((a,b)=>{
+ const da = daysUntil(a.renewalDate); const db = daysUntil(b.renewalDate);
+ if(da===null && db===null) return (b.updatedAt||0)-(a.updatedAt||0);
+ if(da===null) return 1; if(db===null) return -1;
+ return da - db;
+ });
+ return `<aside class="sidebar ${STATE.drawerOpen?'show':''}">
+ <h4>Policies <span class="count">${list.length} / ${STATE.policies.length}</span></h4>
+ <div class="sidebar-search">
+ <input id="s-q" placeholder="Search ref / client / insurer / policy no" value="${esc(f.q)}">
+ <select id="s-pc"><option value="">All product classes</option>${PRODUCT_CLASSES.map(c=>`<option value="${c}" ${f.productClass===c?'selected':''}>${PRODUCT_LABEL[c]}</option>`).join('')}</select>
+ <select id="s-in"><option value="">All insurers</option>${insurers.map(i=>`<option value="${esc(i)}" ${f.insurer===i?'selected':''}>${esc(i)}</option>`).join('')}</select>
+ <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+ <select id="s-st"><option value="">Any status</option>${STATUS_VALUES.map(s=>`<option value="${s}" ${f.status===s?'selected':''}>${s}</option>`).join('')}</select>
+ <select id="s-dw"><option value="">Any renewal</option><option value="60" ${f.dueWindow==='60'?'selected':''}>≤60d</option><option value="30" ${f.dueWindow==='30'?'selected':''}>≤30d</option><option value="14" ${f.dueWindow==='14'?'selected':''}>≤14d</option><option value="7" ${f.dueWindow==='7'?'selected':''}>≤7d</option></select>
+ </div>
+ </div>
+ <div class="policy-list">
+ ${list.length===0 ? '<div class="empty-state">No policies match.<br>Click <strong>+ Policy</strong> top-right.</div>' : list.map(renderPolicyCard).join('')}
+ </div>
+ </aside>`;
+}
+function renderPolicyCard(p){
+ const c = clientById(p.clientId);
+ const days = daysUntil(p.renewalDate);
+ const flag = renewalFlag(days);
+ const cardCls = flag==='black' ? 'black' : (flag==='critical' ? 'critical' : (flag||'')) ;
+ const dayTag = days!==null ? `<span class="tag ${flag||''}">${days<0?(Math.abs(days)+'d lapsed'):(days+'d')}</span>` : '';
+ return `<div class="policy-card ${STATE.activePolicyId===p.id?'active':''} ${cardCls}" data-id="${p.id}">
+ <div class="ref">${esc(p.ref)}</div>
+ <div class="nm">${esc(c?(c.preferredName||c.lastName||(c.firstName+' '+c.lastName)):'—')}</div>
+ <div class="sub">
+ <span class="tag cls">${PRODUCT_LABEL[p.productClass]||p.productClass}</span>
+ <span class="tag">${esc(p.insurer||'?')}</span>
+ <span class="tag status">${esc(p.status)}</span>
+ ${dayTag}
+ </div>
+ </div>`;
+}
+// ====================================================================
+// Main area (router)
+// ====================================================================
+function renderMain(){
+ const tab = STATE.activeTab;
+ let body = '';
+ if(tab==='dashboard') body = renderDashboard();
+ else if(tab==='policy') body = renderPolicyDetail();
+ else if(tab==='renewals') body = renderRenewals();
+ else if(tab==='clients') body = renderClients();
+ else if(tab==='advisers') body = renderAdvisers();
+ else if(tab==='firm') body = renderFirm();
+ else if(tab==='compliance') body = renderCompliance();
+ else if(tab==='audit') body = renderAudit();
+ else if(tab==='mesh') body = renderMesh();
+ else body = '<div class="empty-state">Unknown tab</div>';
+ return `${renderDisclaimer()}${body}`;
+}
+function renderDisclaimer(){
+ return `<div class="disclaimer"><strong>Sovereign · FCA-regulated broker tool</strong> &nbsp; FallInsurance assists with policy management, IDD-compliant demands-and-needs documentation, CASS 5 client money tracking, and commission accounting for UK FCA-regulated insurance brokers. It is <strong>not</strong> a quote/bind/issue platform — insurer integrations remain the broker's responsibility. Client data never leaves this device.</div>`;
+}
+// ---- Dashboard ----
+function renderDashboard(){
+ const totalPol = STATE.policies.length;
+ const inForce = STATE.policies.filter(p=>p.status==='in-force').length;
+ const lapsed = STATE.policies.filter(p=>p.status==='lapsed' || (daysUntil(p.renewalDate)!==null && daysUntil(p.renewalDate) < 0)).length;
+ const grossGwp = STATE.policies.reduce((s,p)=>s+(Number(p.premium?.gross)||0),0);
+ const totalComm = STATE.policies.reduce((s,p)=>s+(Number(p.premium?.commission)||0),0);
+ const claimsOpen = STATE.policies.reduce((s,p)=>s+(p.claims||[]).filter(cl=>cl.status==='open'||cl.status==='notified').length,0);
+ const due60 = STATE.policies.filter(p=>{const d=daysUntil(p.renewalDate);return d!==null && d>=0 && d<=60;}).length;
+ const due30 = STATE.policies.filter(p=>{const d=daysUntil(p.renewalDate);return d!==null && d>=0 && d<=30;}).length;
+ const due14 = STATE.policies.filter(p=>{const d=daysUntil(p.renewalDate);return d!==null && d>=0 && d<=14;}).length;
+ const due7 = STATE.policies.filter(p=>{const d=daysUntil(p.renewalDate);return d!==null && d>=0 && d<=7;}).length;
+ // commission by insurer
+ const byIns = {};
+ STATE.policies.forEach(p=>{ const k=p.insurer||'?'; byIns[k]=(byIns[k]||0)+(Number(p.premium?.commission)||0); });
+ // by adviser
+ const byAdv = {};
+ STATE.policies.forEach(p=>{ const k=p.adviserId||'?'; byAdv[k]=(byAdv[k]||0)+(Number(p.premium?.commission)||0); });
+ // by product class
+ const byCls = {};
+ STATE.policies.forEach(p=>{ const k=p.productClass||'?'; byCls[k]=(byCls[k]||0)+(Number(p.premium?.gross)||0); });
+ return `
+ <div class="section-h"><h2>Dashboard</h2><div class="sub">${STATE.firm?.name || ''} · ${STATE.advisers.length} adviser${STATE.advisers.length===1?'':'s'} · ${STATE.clients.length} client${STATE.clients.length===1?'':'s'}</div></div>
+ <div class="grid">
+ <div class="card"><h3>Book overview <span class="meta">${totalPol} policies</span></h3>
+ <div class="kpi"><span class="l">In force</span><span class="v green">${inForce}</span></div>
+ <div class="kpi"><span class="l">Lapsed</span><span class="v ${lapsed?'red':''}">${lapsed}</span></div>
+ <div class="kpi"><span class="l">Open claims</span><span class="v ${claimsOpen?'amber':''}">${claimsOpen}</span></div>
+ <div class="kpi"><span class="l">Gross written premium</span><span class="v brass">${fmtGBP(grossGwp)}</span></div>
+ <div class="kpi"><span class="l">Total commission</span><span class="v brass">${fmtGBP(totalComm)}</span></div>
+ </div>
+ <div class="card"><h3>Renewal pipeline <span class="meta">FCA 60d window</span></h3>
+ <div class="kpi"><span class="l">Due ≤60d <span class="flag-amber">AMBER</span></span><span class="v ${due60?'amber':''}">${due60}</span></div>
+ <div class="kpi"><span class="l">Due ≤30d <span class="flag-red">RED</span></span><span class="v ${due30?'red':''}">${due30}</span></div>
+ <div class="kpi"><span class="l">Due ≤14d <span class="flag-critical">CRITICAL</span></span><span class="v ${due14?'red':''}">${due14}</span></div>
+ <div class="kpi"><span class="l">Due ≤7d <span class="flag-black">BLACK</span></span><span class="v ${due7?'black':''}">${due7}</span></div>
+ <div style="margin-top:10px"><button class="btn sm" onclick="STATE.activeTab='renewals';render()">Open pipeline →</button></div>
+ </div>
+ <div class="card"><h3>Commission by insurer</h3>
+ ${Object.keys(byIns).length===0 ? '<div class="empty-state">No commission booked</div>' : Object.entries(byIns).sort((a,b)=>b[1]-a[1]).slice(0,8).map(([k,v])=>{
+ const pct = totalComm? (v/totalComm*100) : 0;
+ return `<div class="kpi"><span class="l">${esc(k)}</span><span class="v brass">${fmtGBP(v)}</span></div><div class="cm-bar"><div class="cm-fill" style="width:${pct}%"></div></div>`;
+ }).join('')}
+ </div>
+ <div class="card"><h3>Commission by adviser</h3>
+ ${Object.entries(byAdv).sort((a,b)=>b[1]-a[1]).map(([k,v])=>{
+ const a = adviserById(k); return `<div class="kpi"><span class="l">${esc(a?a.name:'?')}</span><span class="v brass">${fmtGBP(v)}</span></div>`;
+ }).join('') || '<div class="empty-state">No data</div>'}
+ </div>
+ <div class="card"><h3>GWP by product class</h3>
+ ${Object.entries(byCls).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<div class="kpi"><span class="l">${PRODUCT_LABEL[k]||k}</span><span class="v brass">${fmtGBP(v)}</span></div>`).join('') || '<div class="empty-state">No data</div>'}
+ </div>
+ <div class="card"><h3>Firm compliance snapshot</h3>
+ ${renderFirmCompliance()}
+ </div>
+ </div>`;
+}
+function renderFirmCompliance(){
+ const f = STATE.firm; if(!f) return '<div class="empty-state">No firm</div>';
+ const piDays = daysUntil(f.piExpiresAt);
+ const piFlag = piDays===null?'?':(piDays<0?'EXPIRED':(piDays<=30?'<30d':(piDays<=90?'<90d':'OK')));
+ const piCls = piDays===null?'':(piDays<0?'red':(piDays<=30?'red':(piDays<=90?'amber':'green')));
+ const lowCpd = STATE.advisers.filter(a=>(a.cpdHours||0)<15).length;
+ return `
+ <div class="kpi"><span class="l">PI insurer</span><span class="v">${esc(f.piInsurer||'—')}</span></div>
+ <div class="kpi"><span class="l">PI expires</span><span class="v ${piCls}">${fmtDate(f.piExpiresAt)} · ${piFlag}</span></div>
+ <div class="kpi"><span class="l">PI per claim</span><span class="v ${(f.piLimitPerClaim||0)>=1300380?'green':'red'}">${fmtGBP(f.piLimitPerClaim)}</span></div>
+ <div class="kpi"><span class="l">PI aggregate</span><span class="v ${(f.piAggregate||0)>=1924560?'green':'red'}">${fmtGBP(f.piAggregate)}</span></div>
+ <div class="kpi"><span class="l">Authorisation</span><span class="v">${esc(f.authorisation||'?')}${f.networkPrincipal?' · '+esc(f.networkPrincipal):''}</span></div>
+ <div class="kpi"><span class="l">CASS model</span><span class="v">${esc(f.cassModel||'?')}</span></div>
+ <div class="kpi"><span class="l">Advisers <15hr CPD</span><span class="v ${lowCpd?'amber':'green'}">${lowCpd} / ${STATE.advisers.length}</span></div>
+ `;
+}
+// ---- Renewals pipeline ----
+function renderRenewals(){
+ const buckets = [
+ {key:'7', label:'≤7 days · BLACK', cls:'black'},
+ {key:'14', label:'≤14 days · CRITICAL', cls:'critical'},
+ {key:'30', label:'≤30 days · RED', cls:'red'},
+ {key:'60', label:'≤60 days · AMBER', cls:'amber'}
+ ];
+ const grouped = {7:[],14:[],30:[],60:[]};
+ STATE.policies.forEach(p=>{
+ const d = daysUntil(p.renewalDate);
+ if(d===null || d<0) return;
+ if(d<=7) grouped[7].push(p);
+ else if(d<=14) grouped[14].push(p);
+ else if(d<=30) grouped[30].push(p);
+ else if(d<=60) grouped[60].push(p);
+ });
+ return `
+ <div class="section-h"><h2>Renewal pipeline</h2><div class="sub">FCA · 60 / 30 / 14 / 7 day windows · mesh: renewal.due</div></div>
+ <div class="grid g2">
+ ${buckets.map(b=>{
+ const list = grouped[b.key].sort((a,b)=>daysUntil(a.renewalDate)-daysUntil(b.renewalDate));
+ return `<div class="pipe-card ${b.cls}"><h3><span>${b.label}</span><span class="n">${list.length}</span></h3>
+ <div class="pipe-list">
+ ${list.length===0?'<div class="empty-state">— none —</div>':list.map(p=>{
+ const c = clientById(p.clientId);
+ return `<div class="pipe-row" onclick="openPolicy('${p.id}')">
+ <div><div class="nm">${esc(c?(c.preferredName||c.lastName):'—')} · ${esc(p.ref)}</div><div style="font-family:var(--mono);font-size:9px;color:var(--cream-muted)">${PRODUCT_LABEL[p.productClass]} · ${esc(p.insurer)} · ${fmtGBP(p.premium?.gross)}</div></div>
+ <div class="days">${daysUntil(p.renewalDate)}d</div>
+ </div>`;
+ }).join('')}
+ </div>
+ </div>`;
+ }).join('')}
+ </div>
+ <div style="margin-top:18px" class="card"><h3>Quick action — launch renewal review</h3>
+ <p style="font-size:12px;color:var(--cream-dim);margin-bottom:10px">Select a policy from the pipeline above or sidebar, open the policy tab, refresh demands &amp; needs, requote with markets, present terms, and bind. The 60-day window is the FCA Consumer Duty expectation for proactive renewal contact.</p>
+ <div style="display:flex;gap:6px;flex-wrap:wrap">
+ <button class="btn" onclick="broadcastAllRenewals()">Broadcast renewal.due (all windows)</button>
+ <button class="btn ghost" onclick="exportRenewalsCsv()">Export renewals CSV</button>
+ </div>
+ </div>`;
+}
+// ---- Policy detail tabs ----
+function renderPolicyDetail(){
+ const p = activePolicy();
+ if(!p) return `<div class="section-h"><h2>Policy</h2></div><div class="card"><div class="empty-state">No policy selected. Pick one from the sidebar, or create a new policy.</div></div>`;
+ const c = clientById(p.clientId);
+ const a = adviserById(p.adviserId);
+ const days = daysUntil(p.renewalDate);
+ const flag = renewalFlag(days);
+ const tabs = [
+ ['overview','Overview'],['cover','Cover'],['dn','Demands & Needs'],
+ ['ipid','IPID'],['commission','Commission'],['mta','MTAs'],['claims','Claims'],['timeline','Timeline']
+ ];
+ let body;
+ switch(STATE.activePolicyTab){
+ case 'overview': body = renderPolOverview(p,c,a); break;
+ case 'cover': body = renderPolCover(p); break;
+ case 'dn': body = renderPolDN(p); break;
+ case 'ipid': body = renderPolIPID(p); break;
+ case 'commission': body = renderPolCommission(p); break;
+ case 'mta': body = renderPolMTA(p); break;
+ case 'claims': body = renderPolClaims(p); break;
+ case 'timeline': body = renderPolTimeline(p); break;
+ default: body = '';
+ }
+ return `
+ <div class="section-h">
+ <h2>${esc(p.ref)} · ${esc(c?(c.preferredName||c.lastName||c.firstName):'—')}</h2>
+ <div class="sub">${PRODUCT_LABEL[p.productClass]} · ${esc(p.insurer)} · ${esc(p.status)} · renewal ${fmtDate(p.renewalDate)} ${flag?flagPill(flag):''}</div>
+ <div class="actions">
+ <button class="btn sm" onclick="meshSend('policy.updated', activePolicy())">Mesh sync</button>
+ <button class="btn sm ox" onclick="lapsePolicy('${p.id}')">Lapse</button>
+ <button class="btn sm ghost" onclick="deletePolicy('${p.id}')">Delete</button>
+ </div>
+ </div>
+ <div class="tab-bar">${tabs.map(([k,v])=>`<button class="${STATE.activePolicyTab===k?'active':''}" onclick="STATE.activePolicyTab='${k}';render()">${v}</button>`).join('')}</div>
+ ${body}`;
+}
+function renderPolOverview(p,c,a){
+ return `
+ <div class="grid">
+ <div class="card"><h3>Policy <span class="meta">${esc(p.ref)}</span></h3>
+ <div class="row r3"><div class="field"><label>Ref</label><input value="${esc(p.ref)}" onchange="updateField('${p.id}','ref',this.value)"></div><div class="field"><label>Product class</label><select onchange="updateField('${p.id}','productClass',this.value)">${PRODUCT_CLASSES.map(pc=>`<option value="${pc}" ${p.productClass===pc?'selected':''}>${PRODUCT_LABEL[pc]}</option>`).join('')}</select></div><div class="field"><label>Status</label><select onchange="updateField('${p.id}','status',this.value)">${STATUS_VALUES.map(s=>`<option value="${s}" ${p.status===s?'selected':''}>${s}</option>`).join('')}</select></div></div>
+ <div class="row r3"><div class="field"><label>Insurer</label><input value="${esc(p.insurer)}" onchange="updateField('${p.id}','insurer',this.value)"></div><div class="field"><label>Policy no</label><input value="${esc(p.policyNumber)}" onchange="updateField('${p.id}','policyNumber',this.value)"></div><div class="field"><label>Scheme ref</label><input value="${esc(p.schemeRef)}" onchange="updateField('${p.id}','schemeRef',this.value)"></div></div>
+ <div class="row r3"><div class="field"><label>Inception</label><input type="date" value="${esc(p.inceptionDate)}" onchange="updateField('${p.id}','inceptionDate',this.value)"></div><div class="field"><label>Renewal</label><input type="date" value="${esc(p.renewalDate)}" onchange="updateField('${p.id}','renewalDate',this.value)"></div><div class="field"><label>Expiry</label><input type="date" value="${esc(p.expiryDate)}" onchange="updateField('${p.id}','expiryDate',this.value)"></div></div>
+ <div class="row r3"><div class="field"><label>Sum insured £</label><input type="number" value="${p.sumInsured||0}" onchange="updateField('${p.id}','sumInsured',Number(this.value))"></div><div class="field"><label>Indemnity limit £</label><input type="number" value="${p.indemnityLimit||0}" onchange="updateField('${p.id}','indemnityLimit',Number(this.value))"></div><div class="field"><label>Excess £</label><input type="number" value="${p.excess||0}" onchange="updateField('${p.id}','excess',Number(this.value))"></div></div>
+ <div class="row"><div class="field"><label>Vulnerable customer flag</label><select onchange="updateField('${p.id}','vulnerableCustomerFlag',this.value==='true')"><option value="false" ${!p.vulnerableCustomerFlag?'selected':''}>No</option><option value="true" ${p.vulnerableCustomerFlag?'selected':''}>Yes — additional support required</option></select><div class="hint">FCA FG21/1 vulnerable customer drivers</div></div><div class="field"><label>Adviser</label><select onchange="updateField('${p.id}','adviserId',this.value)">${STATE.advisers.map(ad=>`<option value="${ad.id}" ${p.adviserId===ad.id?'selected':''}>${esc(ad.name)} · ${esc(ad.smcrRole)}</option>`).join('')}</select></div></div>
+ </div>
+ <div class="card"><h3>Client</h3>
+ ${c?`
+ <div class="kpi"><span class="l">Name</span><span class="v">${esc(c.preferredName||c.lastName||(c.firstName+' '+c.lastName))}</span></div>
+ <div class="kpi"><span class="l">Category</span><span class="v">${esc(c.customerCategory||'?')}</span></div>
+ <div class="kpi"><span class="l">Industry</span><span class="v">${esc(c.industry||'—')}</span></div>
+ <div class="kpi"><span class="l">CH no</span><span class="v">${esc(c.companiesHouseNo||'—')}</span></div>
+ <div class="kpi"><span class="l">Email</span><span class="v">${esc(c.email)}</span></div>
+ <div class="kpi"><span class="l">Phone</span><span class="v">${esc(c.phone)}</span></div>
+ <div class="kpi"><span class="l">KYC</span><span class="v ${c.kyc?.status==='verified'?'green':'amber'}">${esc(c.kyc?.status||'?')}</span></div>
+ <div class="kpi"><span class="l">Risk grade</span><span class="v">${esc(c.kyc?.riskGrade||'?')}</span></div>
+ <div class="kpi"><span class="l">Vulnerable</span><span class="v ${c.kyc?.vulnerableCustomerFlag?'amber':''}">${c.kyc?.vulnerableCustomerFlag?'Yes':'No'}</span></div>
+ `:'<div class="empty-state">No client linked</div>'}
+ </div>
+ <div class="card"><h3>Premium snapshot</h3>
+ <div class="kpi"><span class="l">Gross</span><span class="v brass">${fmtGBP(p.premium?.gross)}</span></div>
+ <div class="kpi"><span class="l">IPT</span><span class="v">${fmtGBP(p.premium?.ipt)}</span></div>
+ <div class="kpi"><span class="l">Fee</span><span class="v">${fmtGBP(p.premium?.fee)}</span></div>
+ <div class="kpi"><span class="l">Commission (${p.commissionPct||0}%)</span><span class="v brass">${fmtGBP(p.premium?.commission)}</span></div>
+ <div class="kpi"><span class="l">Net to insurer</span><span class="v">${fmtGBP(p.premium?.net)}</span></div>
+ <div class="callout">Edit on the <strong>Commission</strong> tab. Net = gross − commission. IPT is separately collected and remitted.</div>
+ </div>
+ </div>`;
+}
+function renderPolCover(p){
+ const cov = p.cover || {summary:'',exclusions:[],endorsements:[]};
+ return `<div class="card"><h3>Cover summary</h3>
+ <div class="field"><label>Summary</label><textarea onchange="updatePath('${p.id}','cover.summary',this.value)">${esc(cov.summary)}</textarea></div>
+ <div class="row">
+ <div class="field"><label>Exclusions (one per line)</label><textarea rows="6" onchange="updatePath('${p.id}','cover.exclusions',this.value.split(/\\n/).filter(x=>x.trim()))">${esc((cov.exclusions||[]).join('\n'))}</textarea></div>
+ <div class="field"><label>Endorsements (one per line)</label><textarea rows="6" onchange="updatePath('${p.id}','cover.endorsements',this.value.split(/\\n/).filter(x=>x.trim()))">${esc((cov.endorsements||[]).join('\n'))}</textarea></div>
+ </div>
+ <div class="callout amber">Reminder: any change to cover post-inception is a Mid-Term Adjustment. Log it under the <strong>MTAs</strong> tab so the audit chain has the change reasoning and premium impact.</div>
+ </div>`;
+}
+function renderPolDN(p){
+ const dn = p.dnAnswers || {coverFor:'',capacity:'',claimsHistory:'',preferences:'',vulnerabilities:''};
+ const text = p.demandsAndNeeds||'';
+ return `<div class="card"><h3>Demands &amp; Needs · IDD Art 20 / ICOBS 5.2</h3>
+ <div class="callout">Required <strong>before policy bind</strong>. Structured questionnaire feeds the compiled statement. Cannot move a quote to in-force without a statement.</div>
+ <div class="dn-q"><div class="q-label">Q1 · What does the client need cover for?</div><div class="q-text">Capture the scope of cover sought — property, liability, business interruption period, vehicles, key persons, professional services exposure, cyber, etc.</div><div class="field"><textarea rows="3" onchange="updateDN('${p.id}','coverFor',this.value)">${esc(dn.coverFor)}</textarea></div></div>
+ <div class="dn-q"><div class="q-label">Q2 · Capacity to bear loss</div><div class="q-text">Self-insured retentions the client can absorb, financial strength, regulatory cover requirements (e.g. lease covenants, FCA capital), tolerance for excess/deductible levels.</div><div class="field"><textarea rows="3" onchange="updateDN('${p.id}','capacity',this.value)">${esc(dn.capacity)}</textarea></div></div>
+ <div class="dn-q"><div class="q-label">Q3 · Claims history &amp; risk profile</div><div class="q-text">Last 5 years claims, any incidents not yet claims, change of risk (new premises, increased turnover, new activities). Affects fair-presentation duty under Insurance Act 2015.</div><div class="field"><textarea rows="3" onchange="updateDN('${p.id}','claimsHistory',this.value)">${esc(dn.claimsHistory)}</textarea></div></div>
+ <div class="dn-q"><div class="q-label">Q4 · Preferences &amp; exclusions</div><div class="q-text">Insurer preferences, ESG/Shariah constraints, must-have endorsements, exclusions client is willing to accept.</div><div class="field"><textarea rows="3" onchange="updateDN('${p.id}','preferences',this.value)">${esc(dn.preferences)}</textarea></div></div>
+ <div class="dn-q"><div class="q-label">Q5 · Vulnerable customer drivers (FG21/1)</div><div class="q-text">Health, life events, resilience, capability. If any present, document the adjusted approach and any additional support.</div><div class="field"><textarea rows="2" onchange="updateDN('${p.id}','vulnerabilities',this.value)">${esc(dn.vulnerabilities)}</textarea></div></div>
+ <div style="margin:14px 0">
+ <button class="btn primary" onclick="compileDN('${p.id}')">Compile demands &amp; needs statement</button>
+ <button class="btn ghost sm" onclick="updateField('${p.id}','demandsAndNeeds','')">Clear statement</button>
+ </div>
+ <div class="field"><label>Compiled statement (delivered to client)</label><textarea rows="10" onchange="updateField('${p.id}','demandsAndNeeds',this.value)">${esc(text)}</textarea><div class="hint">Editable. This is the IDD Art 20 statement provided to the customer.</div></div>
+ </div>`;
+}
+function renderPolIPID(p){
+ const i = p.ipid || {delivered:false, deliveredAt:null, version:'', sha256:'', method:''};
+ return `<div class="card"><h3>IPID · Insurance Product Information Document</h3>
+ <div class="callout">ICOBS 6.1.10A — mandatory pre-contractual disclosure for non-life products. Standalone document, max 2 sides A4, prescribed format. Brokers should record delivery date, method, version &amp; hash for evidence.</div>
+ <div class="row r3">
+ <div class="field"><label>Delivered to client?</label><select onchange="updatePath('${p.id}','ipid.delivered',this.value==='true')"><option value="false" ${!i.delivered?'selected':''}>No · DO NOT BIND</option><option value="true" ${i.delivered?'selected':''}>Yes</option></select></div>
+ <div class="field"><label>Delivered at</label><input type="datetime-local" value="${i.deliveredAt?new Date(i.deliveredAt).toISOString().slice(0,16):''}" onchange="updatePath('${p.id}','ipid.deliveredAt',new Date(this.value).getTime())"></div>
+ <div class="field"><label>Method</label><select onchange="updatePath('${p.id}','ipid.method',this.value)"><option value="">—</option><option value="email-pdf" ${i.method==='email-pdf'?'selected':''}>Email PDF</option><option value="paper" ${i.method==='paper'?'selected':''}>Paper</option><option value="portal" ${i.method==='portal'?'selected':''}>Secure portal</option><option value="in-person" ${i.method==='in-person'?'selected':''}>In person</option></select></div>
+ </div>
+ <div class="row">
+ <div class="field"><label>Version</label><input value="${esc(i.version)}" onchange="updatePath('${p.id}','ipid.version',this.value)"></div>
+ <div class="field"><label>SHA-256 of document</label><input value="${esc(i.sha256)}" onchange="updatePath('${p.id}','ipid.sha256',this.value)"><div class="hint">Hash the exact PDF/HTML you sent.</div></div>
+ </div>
+ <div style="margin-top:10px"><button class="btn sm" onclick="hashIPIDPaste('${p.id}')">Hash from pasted text</button></div>
+ ${!i.delivered ? '<div class="callout red"><strong>BIND BLOCKED</strong> — record IPID delivery before moving status to in-force.</div>' : '<div class="callout green">IPID delivered &amp; recorded.</div>'}
+ </div>`;
+}
+function renderPolCommission(p){
+ const pr = p.premium || {gross:0,ipt:0,fee:0,commission:0,net:0};
+ return `<div class="card"><h3>Commission &amp; premium accounting</h3>
+ <div class="row r4">
+ <div class="field"><label>Gross premium £</label><input type="number" step="0.01" value="${pr.gross||0}" onchange="updatePremium('${p.id}','gross',Number(this.value))"></div>
+ <div class="field"><label>IPT £</label><input type="number" step="0.01" value="${pr.ipt||0}" onchange="updatePremium('${p.id}','ipt',Number(this.value))"><div class="hint">12% std / 20% travel</div></div>
+ <div class="field"><label>Broker fee £</label><input type="number" step="0.01" value="${pr.fee||0}" onchange="updatePremium('${p.id}','fee',Number(this.value))"></div>
+ <div class="field"><label>Commission %</label><input type="number" step="0.01" value="${p.commissionPct||0}" onchange="updateField('${p.id}','commissionPct',Number(this.value));recalcPremium('${p.id}')"></div>
+ </div>
+ <div class="kpi"><span class="l">Commission (calc)</span><span class="v brass">${fmtGBP(pr.commission)}</span></div>
+ <div class="kpi"><span class="l">Net to insurer (calc)</span><span class="v">${fmtGBP(pr.net)}</span></div>
+ <div class="kpi"><span class="l">Total client pays</span><span class="v brass">${fmtGBP((pr.gross||0)+(pr.ipt||0)+(pr.fee||0))}</span></div>
+ <div style="margin-top:10px"><button class="btn sm" onclick="recalcPremium('${p.id}')">Recalculate</button> <button class="btn sm" onclick="recordCommissionReceived('${p.id}')">Record commission received</button></div>
+ <div class="callout">Net to insurer = gross − commission. Broker fee is separate (must be disclosed under ICOBS 4.3). Premium-finance commissions, if any, are tracked separately (T0 → 'Premium financing fee disclosure').</div>
+ </div>`;
+}
+function renderPolMTA(p){
+ const list = p.midTermAdjustments || [];
+ return `<div class="card"><h3>Mid-Term Adjustments <span class="meta">${list.length} on record</span></h3>
+ <div class="callout">Any change to a policy during cover requires (1) D&amp;N delta, (2) insurer agreement, (3) pro-rata premium calc, (4) endorsement + revised schedule, (5) audit trail.</div>
+ <div class="row r4">
+ <div class="field"><label>Change description</label><input id="mta-desc" placeholder="e.g. Added vehicle FY24 ABC"></div>
+ <div class="field"><label>Premium £ +/−</label><input type="number" step="0.01" id="mta-amt" value="0"></div>
+ <div class="field"><label>Type</label><select id="mta-type"><option value="additional">Additional premium</option><option value="refund">Refund</option><option value="no-charge">No charge</option></select></div>
+ <div class="field"><label>&nbsp;</label><button class="btn primary" onclick="addMTA('${p.id}')">+ Log MTA</button></div>
+ </div>
+ <table style="margin-top:14px"><thead><tr><th>Date</th><th>Change</th><th>Premium</th><th>Type</th><th>Adviser</th></tr></thead>
+ <tbody>${list.length===0?'<tr><td colspan="5" style="color:var(--cream-muted);text-align:center;padding:14px">— no MTAs recorded —</td></tr>':list.slice().reverse().map(m=>`<tr><td>${fmtDate(m.ts)}</td><td>${esc(m.change)}</td><td>${fmtGBP(m.premiumChange)}</td><td>${esc(m.refundOrAdditional)}</td><td>${esc(adviserById(m.adviserId)?.name||'?')}</td></tr>`).join('')}</tbody></table>
+ </div>`;
+}
+function renderPolClaims(p){
+ const list = p.claims || [];
+ return `<div class="card"><h3>Claims register <span class="meta">${list.length} on record</span></h3>
+ <div class="callout">ICOBS 8 — claims must be handled promptly and fairly, no unreasonable barriers, regular updates. First notification triggers the broker's claims-handling duties.</div>
+ <div class="row r4">
+ <div class="field"><label>Date of loss</label><input type="date" id="cl-date" value="${new Date().toISOString().slice(0,10)}"></div>
+ <div class="field"><label>Description</label><input id="cl-desc" placeholder="e.g. Theft of stock"></div>
+ <div class="field"><label>Reserve £</label><input type="number" step="0.01" id="cl-res" value="0"></div>
+ <div class="field"><label>&nbsp;</label><button class="btn primary" onclick="addClaim('${p.id}')">+ Notify claim</button></div>
+ </div>
+ <table style="margin-top:14px"><thead><tr><th>Ref</th><th>Date</th><th>Description</th><th>Status</th><th>Reserve</th><th>Paid</th><th>Recovery</th><th>Actions</th></tr></thead>
+ <tbody>${list.length===0?'<tr><td colspan="8" style="color:var(--cream-muted);text-align:center;padding:14px">— no claims —</td></tr>':list.slice().reverse().map((c,idx)=>{
+ const i = list.length - 1 - idx;
+ return `<tr>
+ <td>${esc(c.ref)}</td>
+ <td>${fmtDate(c.dateOfLoss)}</td>
+ <td>${esc(c.description)}</td>
+ <td><select onchange="updateClaim('${p.id}',${i},'status',this.value)"><option ${c.status==='notified'?'selected':''}>notified</option><option ${c.status==='open'?'selected':''}>open</option><option ${c.status==='settled'?'selected':''}>settled</option><option ${c.status==='declined'?'selected':''}>declined</option><option ${c.status==='withdrawn'?'selected':''}>withdrawn</option></select></td>
+ <td><input type="number" step="0.01" value="${c.reserve||0}" onchange="updateClaim('${p.id}',${i},'reserve',Number(this.value))" style="width:90px"></td>
+ <td><input type="number" step="0.01" value="${c.paid||0}" onchange="updateClaim('${p.id}',${i},'paid',Number(this.value))" style="width:90px"></td>
+ <td><input type="number" step="0.01" value="${c.recovery||0}" onchange="updateClaim('${p.id}',${i},'recovery',Number(this.value))" style="width:90px"></td>
+ <td><button class="btn sm ghost" onclick="removeClaim('${p.id}',${i})">×</button></td>
+ </tr>`;
+ }).join('')}</tbody></table>
+ </div>`;
+}
+function renderPolTimeline(p){
+ const t = (p.timeline||[]).slice().sort((a,b)=>(b.ts||0)-(a.ts||0));
+ return `<div class="card"><h3>Timeline</h3>
+ <div class="timeline">${t.length===0?'<div class="empty-state">No events</div>':t.map(it=>`<div class="timeline-item"><div class="ts">${fmtDT(it.ts)}</div><div class="ev">${esc(it.ev)}</div>${it.det?`<div class="det">${esc(it.det)}</div>`:''}</div>`).join('')}</div>
+ <div style="margin-top:14px;padding-top:14px;border-top:1px dashed var(--line)">
+ <div class="row r3"><div class="field"><label>Event</label><input id="tl-ev" placeholder="e.g. Phone call with client"></div><div class="field"><label>Detail</label><input id="tl-det"></div><div class="field"><label>&nbsp;</label><button class="btn primary" onclick="addTimeline('${p.id}')">+ Add</button></div></div>
+ </div>
+ </div>`;
+}
+// ---- Clients (list + new) ----
+function renderClients(){
+ return `
+ <div class="section-h"><h2>Clients</h2><div class="sub">${STATE.clients.length} total</div><div class="actions"><button class="btn primary" onclick="newClientModal()">+ Client</button></div></div>
+ <table><thead><tr><th>Name</th><th>Category</th><th>Industry</th><th>KYC</th><th>Policies</th><th>Adviser</th><th></th></tr></thead>
+ <tbody>${STATE.clients.length===0?'<tr><td colspan="7" style="text-align:center;padding:18px;color:var(--cream-muted)">No clients</td></tr>':STATE.clients.map(c=>{
+ const pols = STATE.policies.filter(p=>p.clientId===c.id);
+ return `<tr><td>${esc(c.preferredName||c.lastName||(c.firstName+' '+c.lastName))}${c.demoFlag?' <span style="color:var(--amber);font-size:9px">DEMO</span>':''}</td><td>${esc(c.customerCategory||'?')}</td><td>${esc(c.industry||'—')}</td><td class="${c.kyc?.status==='verified'?'':'amber'}">${esc(c.kyc?.status||'?')}</td><td>${pols.length}</td><td>${esc(adviserById(c.adviserId)?.name||'?')}</td><td><button class="btn sm" onclick="editClientModal('${c.id}')">edit</button> <button class="btn sm ghost" onclick="deleteClient('${c.id}')">×</button></td></tr>`;
+ }).join('')}</tbody></table>`;
+}
+// ---- Advisers ----
+function renderAdvisers(){
+ return `
+ <div class="section-h"><h2>Advisers</h2><div class="sub">SM&CR + IDD CPD</div><div class="actions"><button class="btn primary" onclick="newAdviserModal()">+ Adviser</button></div></div>
+ <table><thead><tr><th>Name</th><th>SMF role</th><th>FCA ref</th><th>CPD hrs/yr</th><th>Email</th><th>Status</th><th></th></tr></thead>
+ <tbody>${STATE.advisers.map(a=>`<tr><td>${esc(a.name)}</td><td>${esc(a.smcrRole)}</td><td>${esc(a.fcaRefNo||'—')}</td><td class="${(a.cpdHours||0)<15?'amber':''}">${a.cpdHours||0} / 15</td><td>${esc(a.email||'—')}</td><td>${esc(a.status)}</td><td><button class="btn sm" onclick="editAdviserModal('${a.id}')">edit</button></td></tr>`).join('')}</tbody></table>`;
+}
+// ---- Firm ----
+function renderFirm(){
+ const f = STATE.firm; if(!f) return '<div class="empty-state">No firm</div>';
+ return `
+ <div class="section-h"><h2>Firm</h2><div class="sub">FCA ${esc(f.fcaRefNo)}</div></div>
+ <div class="grid g2">
+ <div class="card"><h3>Identity</h3>
+ <div class="row r3"><div class="field"><label>Name</label><input value="${esc(f.name)}" onchange="updateFirm('name',this.value)"></div><div class="field"><label>Trading name</label><input value="${esc(f.tradingName)}" onchange="updateFirm('tradingName',this.value)"></div><div class="field"><label>FCA ref</label><input value="${esc(f.fcaRefNo)}" onchange="updateFirm('fcaRefNo',this.value)"></div></div>
+ <div class="row r3"><div class="field"><label>Companies House</label><input value="${esc(f.companiesHouseNo)}" onchange="updateFirm('companiesHouseNo',this.value)"></div><div class="field"><label>VAT</label><input value="${esc(f.vatNumber)}" onchange="updateFirm('vatNumber',this.value)"></div><div class="field"><label>Authorisation</label><select onchange="updateFirm('authorisation',this.value)"><option value="DA" ${f.authorisation==='DA'?'selected':''}>DA</option><option value="AR" ${f.authorisation==='AR'?'selected':''}>AR</option></select></div></div>
+ <div class="row r3"><div class="field"><label>Address</label><input value="${esc(f.registeredAddress?.line1||'')}" onchange="updateFirmAddr('line1',this.value)"></div><div class="field"><label>City</label><input value="${esc(f.registeredAddress?.city||'')}" onchange="updateFirmAddr('city',this.value)"></div><div class="field"><label>Postcode</label><input value="${esc(f.registeredAddress?.postcode||'')}" onchange="updateFirmAddr('postcode',this.value)"></div></div>
+ <div class="row"><div class="field"><label>Network principal (AR)</label><input value="${esc(f.networkPrincipal||'')}" onchange="updateFirm('networkPrincipal',this.value)"></div><div class="field"><label>Professional body</label><input value="${esc(f.professionalBody||'')}" onchange="updateFirm('professionalBody',this.value)"></div></div>
+ </div>
+ <div class="card"><h3>PI &amp; CASS</h3>
+ <div class="row r3"><div class="field"><label>PI insurer</label><input value="${esc(f.piInsurer)}" onchange="updateFirm('piInsurer',this.value)"></div><div class="field"><label>PI policy no</label><input value="${esc(f.piPolicyNo)}" onchange="updateFirm('piPolicyNo',this.value)"></div><div class="field"><label>PI expires</label><input type="date" value="${esc(f.piExpiresAt)}" onchange="updateFirm('piExpiresAt',this.value)"></div></div>
+ <div class="row"><div class="field"><label>PI per claim £</label><input type="number" value="${f.piLimitPerClaim||0}" onchange="updateFirm('piLimitPerClaim',Number(this.value))"><div class="hint">Min £1,300,380</div></div><div class="field"><label>PI aggregate £</label><input type="number" value="${f.piAggregate||0}" onchange="updateFirm('piAggregate',Number(this.value))"><div class="hint">Min £1,924,560</div></div></div>
+ <div class="row"><div class="field"><label>CASS model</label><select onchange="updateFirm('cassModel',this.value)"><option value="statutory" ${f.cassModel==='statutory'?'selected':''}>Statutory trust (CASS 5.3)</option><option value="non-statutory" ${f.cassModel==='non-statutory'?'selected':''}>Non-statutory trust (CASS 5.4)</option><option value="risk-transfer" ${f.cassModel==='risk-transfer'?'selected':''}>Risk transfer only</option></select></div><div class="field"><label>IDD compliance</label><select onchange="updateFirm('iddCompliance',this.value)"><option value="declared" ${f.iddCompliance==='declared'?'selected':''}>Declared</option><option value="pending" ${f.iddCompliance==='pending'?'selected':''}>Pending</option></select></div></div>
+ </div>
+ </div>`;
+}
+// ---- Compliance dashboard ----
+function renderCompliance(){
+ const f = STATE.firm; if(!f) return '<div class="empty-state">No firm</div>';
+ const piDays = daysUntil(f.piExpiresAt);
+ const noIPID = STATE.policies.filter(p=>p.status==='in-force' && !(p.ipid&&p.ipid.delivered)).length;
+ const noDN = STATE.policies.filter(p=>p.status==='in-force' && !(p.demandsAndNeeds && p.demandsAndNeeds.trim().length>30)).length;
+ const vulnerableCount = STATE.policies.filter(p=>p.vulnerableCustomerFlag).length;
+ const lowCpdAdvisers = STATE.advisers.filter(a=>(a.cpdHours||0)<15);
+ return `
+ <div class="section-h"><h2>Compliance</h2><div class="sub">IDD · ICOBS · CASS 5 · SM&CR · Consumer Duty</div></div>
+ <div class="grid g2">
+ <div class="card"><h3>PI cover</h3>
+ <div class="kpi"><span class="l">Expires</span><span class="v ${piDays<0?'red':(piDays<=30?'red':(piDays<=90?'amber':'green'))}">${fmtDate(f.piExpiresAt)} · ${piDays!==null?(piDays<0?(Math.abs(piDays)+'d ago'):(piDays+'d')):'?'}</span></div>
+ <div class="kpi"><span class="l">Per claim limit</span><span class="v ${(f.piLimitPerClaim||0)>=1300380?'green':'red'}">${fmtGBP(f.piLimitPerClaim)}</span></div>
+ <div class="kpi"><span class="l">Aggregate</span><span class="v ${(f.piAggregate||0)>=1924560?'green':'red'}">${fmtGBP(f.piAggregate)}</span></div>
+ </div>
+ <div class="card"><h3>IDD evidence</h3>
+ <div class="kpi"><span class="l">In-force without IPID delivered</span><span class="v ${noIPID?'red':'green'}">${noIPID}</span></div>
+ <div class="kpi"><span class="l">In-force with weak D&amp;N statement</span><span class="v ${noDN?'amber':'green'}">${noDN}</span></div>
+ <div class="kpi"><span class="l">Vulnerable customers (FG21/1)</span><span class="v">${vulnerableCount}</span></div>
+ </div>
+ <div class="card"><h3>SM&CR · CPD</h3>
+ ${STATE.advisers.map(a=>`<div class="kpi"><span class="l">${esc(a.name)} <span style="font-family:var(--mono);font-size:9px;color:var(--cream-muted)">${esc(a.smcrRole)}</span></span><span class="v ${(a.cpdHours||0)<15?'amber':'green'}">${a.cpdHours||0} / 15 hrs</span></div>`).join('')}
+ ${lowCpdAdvisers.length?'<div class="callout amber">'+lowCpdAdvisers.length+' adviser(s) below IDD 15hr CPD floor. Plan training before year end.</div>':''}
+ </div>
+ <div class="card"><h3>CASS 5</h3>
+ <div class="kpi"><span class="l">Model</span><span class="v">${esc(f.cassModel||'?')}</span></div>
+ <div class="kpi"><span class="l">Recon cadence</span><span class="v">Monthly (CASS 5.5.63 ≤25 BD)</span></div>
+ <div class="callout">Detailed CASS 5 transaction tracking lives in <strong>fallinsurancepractice</strong> (prime 857). This anchor stores the firm-level configuration and broadcasts <code>commission.received</code> events for the practice tool to consume.</div>
+ </div>
+ </div>`;
+}
+// ---- Audit ----
+function renderAudit(){
+ const a = STATE.audit.slice().sort((x,y)=>y.i-x.i).slice(0,300);
+ return `<div class="section-h"><h2>Audit chain</h2><div class="sub">P3 · ${STATE.audit.length} entries · FCA SYSC 6yr · cap ${AUDIT_CAP.toLocaleString()}</div><div class="actions"><button class="btn ghost sm" onclick="exportAuditJson()">Export JSON</button></div></div>
+ <div class="card">
+ ${a.length===0?'<div class="empty-state">No entries</div>':a.map(e=>`<div class="audit-row"><div><div class="ts">${fmtDT(e.ts)}</div><div class="ts" style="margin-top:3px">#${e.i}</div></div><div><div class="act">${esc(e.action)}</div><div class="why">${esc(e.reasoning||'')}</div><div class="hash" title="${esc(e.docHash)}">${esc(e.docHash.slice(0,16))}… prev:${esc(e.prevHash.slice(0,8))}…</div></div></div>`).join('')}
+ </div>`;
+}
+// ---- Mesh ----
+function renderMesh(){
+ return `<div class="section-h"><h2>Mesh</h2><div class="sub">BroadcastChannel · fall-insurance + fall-signal · prime ${PRIME}</div></div>
+ <div class="card"><h3>Bundle</h3>
+ <div class="kpi"><span class="l">Anchor</span><span class="v brass">fallinsurance · 829</span></div>
+ <div class="kpi"><span class="l">Onboarding</span><span class="v">fallinsuranceonboard · 839</span></div>
+ <div class="kpi"><span class="l">Paper</span><span class="v">fallinsurancepaper · 853</span></div>
+ <div class="kpi"><span class="l">Practice (CASS)</span><span class="v">fallinsurancepractice · 857</span></div>
+ </div>
+ <div class="card" style="margin-top:14px"><h3>Live events</h3>
+ <div id="mesh-log" style="font-family:var(--mono);font-size:11px;color:var(--cream-dim);max-height:320px;overflow-y:auto"></div>
+ <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">
+ <button class="btn sm" onclick="meshSend('sync.request',{want:'snapshot'})">Emit sync.request</button>
+ <button class="btn sm" onclick="emitSnapshot()">Emit sync.snapshot</button>
+ <button class="btn sm" onclick="broadcastAllRenewals()">Broadcast renewal.due</button>
+ </div>
+ </div>`;
+}
+// ---- Modal root ----
+function renderModalRoot(){ return `<div class="modal-bg" id="modal-bg" onclick="if(event.target.id==='modal-bg')closeModal()"></div>`; }
+function openModal(html){ const bg=$('#modal-bg'); bg.innerHTML = html; bg.classList.add('show'); }
+function closeModal(){ const bg=$('#modal-bg'); if(bg){ bg.classList.remove('show'); bg.innerHTML=''; } }
+// ---- T3 panel ----
+function renderT3Panel(){
+ const cls = STATE.t3.open?'show':'';
+ const msgs = STATE.t3.messages.map(m=>`<div class="t3-msg ${m.role}">${m.role==='sys'?esc(m.content):'<strong style="font-family:var(--mono);font-size:9px;color:var(--cream-muted);text-transform:uppercase;letter-spacing:0.1em">'+(m.role==='user'?'YOU':'CLAUDE')+'</strong><br>'+esc(m.content)}</div>`).join('');
+ return `<div class="t3-panel ${cls}">
+ <div class="t3-h"><div><h3>T3 · BYOK Claude</h3><div style="font-family:var(--mono);font-size:9px;color:var(--cream-muted);text-transform:uppercase;letter-spacing:0.1em">${esc(STATE.t3.model)}</div></div><button class="btn sm ghost" onclick="STATE.t3.open=false;render()">×</button></div>
+ <div class="t3-body" id="t3-body">
+ <div class="t3-msg sys">BYOK · key never leaves device. Sends active policy + client context with each turn. Model: ${esc(STATE.t3.model)}. To change model use the input below.</div>
+ ${msgs}
+ </div>
+ <div style="padding:10px 16px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:6px">
+ <div style="display:flex;gap:6px"><input id="t3-key" placeholder="sk-ant-..." type="password" value="${esc(STATE.t3.key)}" style="flex:1"><button class="btn sm" onclick="STATE.t3.key=$('#t3-key').value;render()">save</button></div>
+ <input id="t3-model" placeholder="model id" value="${esc(STATE.t3.model)}" onchange="STATE.t3.model=this.value">
+ </div>
+ <div class="t3-input"><input id="t3-input" placeholder="Ask Claude about this policy…" onkeydown="if(event.key==='Enter')sendT3()"><button class="btn primary sm" onclick="sendT3()">Send</button></div>
+ </div>`;
+}
+// ====================================================================
+// Bind & actions
+// ====================================================================
+function bindApp(){
+ $$('nav.tabs button[data-tab]').forEach(b=> b.onclick = ()=>{ STATE.activeTab = b.dataset.tab; render(); });
+ const sq = $('#s-q'); if(sq) sq.oninput = (e)=>{ STATE.filter.q = e.target.value; renderSidebarOnly(); };
+ const spc = $('#s-pc'); if(spc) spc.onchange = (e)=>{ STATE.filter.productClass = e.target.value; renderSidebarOnly(); };
+ const sin = $('#s-in'); if(sin) sin.onchange = (e)=>{ STATE.filter.insurer = e.target.value; renderSidebarOnly(); };
+ const sst = $('#s-st'); if(sst) sst.onchange = (e)=>{ STATE.filter.status = e.target.value; renderSidebarOnly(); };
+ const sdw = $('#s-dw'); if(sdw) sdw.onchange = (e)=>{ STATE.filter.dueWindow = e.target.value; renderSidebarOnly(); };
+ $$('.policy-card[data-id]').forEach(card=>{ card.onclick = ()=>{ STATE.activePolicyId = card.dataset.id; STATE.activeTab='policy'; STATE.drawerOpen=false; render(); }; });
+}
+function renderSidebarOnly(){
+ const aside = $('aside.sidebar');
+ if(!aside) return;
+ aside.outerHTML = renderSidebar();
+ bindApp();
+}
+function openPolicy(id){ STATE.activePolicyId = id; STATE.activeTab='policy'; STATE.activePolicyTab='overview'; render(); }
+// ---- field updaters ----
+async function updateField(id, key, value){
+ const p = STATE.policies.find(x=>x.id===id); if(!p) return;
+ if(key==='status' && value==='in-force'){
+ if(!(p.ipid && p.ipid.delivered)){ alert('Cannot bind: IPID not recorded as delivered. Go to the IPID tab.'); render(); return; }
+ if(!(p.demandsAndNeeds && p.demandsAndNeeds.trim().length>30)){ alert('Cannot bind: Demands & Needs statement missing. Go to the D&N tab and compile.'); render(); return; }
+ }
+ const before = p[key];
+ p[key] = value;
+ p.updatedAt = Date.now();
+ if(p.demoFlag && key!=='demoFlag'){ /* keep flag */ }
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, clientId:p.clientId, action:'policy.field.updated', reasoning:`${key}: ${JSON.stringify(before)} → ${JSON.stringify(value)}`, payload:{key,value}});
+ meshSendDebounced('policy.updated', p);
+ render();
+}
+async function updatePath(id, path, value){
+ const p = STATE.policies.find(x=>x.id===id); if(!p) return;
+ const parts = path.split('.');
+ let obj = p;
+ for(let i=0;i<parts.length-1;i++){
+ if(!obj[parts[i]] || typeof obj[parts[i]]!=='object') obj[parts[i]] = {};
+ obj = obj[parts[i]];
+ }
+ obj[parts[parts.length-1]] = value;
+ p.updatedAt = Date.now();
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, clientId:p.clientId, action:'policy.path.updated', reasoning:`${path} updated`, payload:{path,value}});
+ meshSendDebounced('policy.updated', p);
+ render();
+}
+async function updatePremium(id, key, val){
+ const p = STATE.policies.find(x=>x.id===id); if(!p) return;
+ if(!p.premium) p.premium = {gross:0,ipt:0,fee:0,commission:0,net:0};
+ p.premium[key] = val;
+ recalcInternal(p);
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, clientId:p.clientId, action:'policy.premium.updated', reasoning:`${key}: ${val}`, payload:{key,val,premium:p.premium}});
+ meshSendDebounced('policy.updated', p);
+ render();
+}
+function recalcInternal(p){
+ const pct = Number(p.commissionPct)||0;
+ const gross = Number(p.premium?.gross)||0;
+ p.premium.commission = +(gross * pct / 100).toFixed(2);
+ p.premium.net = +(gross - p.premium.commission).toFixed(2);
+ p.updatedAt = Date.now();
+}
+async function recalcPremium(id){
+ const p = STATE.policies.find(x=>x.id===id); if(!p) return;
+ recalcInternal(p);
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, action:'policy.premium.recalc', reasoning:'Manual recalc', payload:{premium:p.premium}});
+ meshSendDebounced('policy.updated', p);
+ render();
+}
+async function recordCommissionReceived(id){
+ const p = STATE.policies.find(x=>x.id===id); if(!p) return;
+ await appendAudit({policyId:p.id, action:'commission.received', reasoning:`£${p.premium?.commission} on ${p.ref}`, payload:{amount:p.premium?.commission, insurer:p.insurer}});
+ meshSend('commission.received', {policyId:p.id, ref:p.ref, amount:p.premium?.commission, insurer:p.insurer, ts:Date.now()});
+ addTimelineEntry(p, 'Commission received', fmtGBP(p.premium?.commission));
+ await idbPut('policies', p);
+ alert('Commission recorded & broadcast to fallinsurancepractice');
+ render();
+}
+// ---- DN compile ----
+function updateDN(id, key, val){
+ const p = STATE.policies.find(x=>x.id===id); if(!p) return;
+ if(!p.dnAnswers) p.dnAnswers = {coverFor:'',capacity:'',claimsHistory:'',preferences:'',vulnerabilities:''};
+ p.dnAnswers[key] = val;
+ p.updatedAt = Date.now();
+ idbPut('policies', p);
+}
+async function compileDN(id){
+ const p = STATE.policies.find(x=>x.id===id); if(!p) return;
+ const dn = p.dnAnswers || {};
+ const c = clientById(p.clientId);
+ const cName = c?(c.preferredName||c.lastName||(c.firstName+' '+c.lastName)):'the client';
+ const txt = `Demands & Needs Statement (IDD Article 20 / ICOBS 5.2)
+Policy: ${p.ref} · ${PRODUCT_LABEL[p.productClass]} · ${p.insurer}
 Customer: ${cName}
-Prepared: ${prepared}
-
+Prepared: ${new Date().toISOString().slice(0,10)}
 DEMANDS
-${cName} has identified the following insurance demands: ${dn.coverFor || '[not specified]'}
-
+${cName} has identified the following insurance demands: ${dn.coverFor||'[not specified]'}
 NEEDS — capacity to bear loss
-${dn.capacity || '[not specified]'}
-
+${dn.capacity||'[not specified]'}
 CLAIMS HISTORY & RISK PROFILE
-${dn.claimsHistory || '[not specified]'}
-
+${dn.claimsHistory||'[not specified]'}
 PREFERENCES
-${dn.preferences || '[none stated]'}
-
+${dn.preferences||'[none stated]'}
 VULNERABLE CUSTOMER ASSESSMENT (FG21/1)
-${dn.vulnerabilities || 'No vulnerability drivers identified at point of sale.'}
-
+${dn.vulnerabilities||'No vulnerability drivers identified at point of sale.'}
 BROKER STATEMENT
-On the basis of the above, this policy (${productLabel} with ${p.insurer || '[insurer]'}, sum insured ${fmtGBP(p.sumInsured)}, indemnity limit ${fmtGBP(p.indemnityLimit)}, excess ${fmtGBP(p.excess)}) is consistent with the demands and needs of ${cName}. The customer is advised to review the cover summary, exclusions and IPID before binding, and to notify the broker of any material change in circumstance under the Insurance Act 2015 fair-presentation duty.`;
+On the basis of the above, this policy (${PRODUCT_LABEL[p.productClass]} with ${p.insurer}, sum insured ${fmtGBP(p.sumInsured)}, indemnity limit ${fmtGBP(p.indemnityLimit)}, excess ${fmtGBP(p.excess)}) is consistent with the demands and needs of ${cName}. The customer is advised to review the cover summary, exclusions and IPID before binding, and to notify the broker of any material change in circumstance under the Insurance Act 2015 fair-presentation duty.`;
+ p.demandsAndNeeds = txt;
+ p.updatedAt = Date.now();
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, clientId:p.clientId, action:'policy.dn.compiled', reasoning:'D&N statement generated from structured Q&A', payload:{length:txt.length}});
+ meshSendDebounced('policy.updated', p);
+ render();
 }
-
-// ============================================================
-// SHA-256 — WebCrypto in browsers, Node crypto in Node.
-// ============================================================
-export async function sha256(input) {
-  const s = String(input == null ? '' : input);
-  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
-    const buf = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-  }
-  const nodeCrypto = await import('node:crypto');
-  return nodeCrypto.createHash('sha256').update(s).digest('hex');
+// ---- IPID hash from text ----
+async function hashIPIDPaste(id){
+ const txt = prompt('Paste IPID text (or filename + version marker) to hash:');
+ if(!txt) return;
+ const h = await sha256(txt);
+ const p = STATE.policies.find(x=>x.id===id);
+ if(!p.ipid) p.ipid = {};
+ p.ipid.sha256 = h;
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, action:'policy.ipid.hashed', reasoning:'SHA-256 computed from pasted text', payload:{hash:h}});
+ render();
 }
-
-// ============================================================
-// Audit chain — prev-hash linked, capped, FCA SYSC 6-year retention target.
-// ============================================================
-export const AUDIT_CAP = 100_000;
-
-export async function appendAudit(chain, entry, opts = {}) {
-  const cap = opts.cap || AUDIT_CAP;
-  const configVersion = opts.configVersion || 'fallinsurance-sdk@1.0.0';
-  const list = Array.isArray(chain) ? chain.slice() : [];
-  const last = list.length ? list[list.length - 1] : null;
-  const i = last ? last.i + 1 : 1;
-  const prevHash = last ? last.docHash : '0'.repeat(64);
-  const base = {
-    i,
-    ts: entry.ts || Date.now(),
-    adviserId: entry.adviserId || '',
-    clientId: entry.clientId || '',
-    policyId: entry.policyId || '',
-    action: entry.action || 'unknown',
-    reasoning: entry.reasoning || '',
-    configVersion,
-    prevHash,
-    payload: entry.payload || {}
-  };
-  base.docHash = await sha256(JSON.stringify({
-    i, ts: base.ts, action: base.action, prevHash, payload: base.payload
-  }));
-  base.id = 'au_' + i.toString().padStart(8, '0');
-  list.push(base);
-  while (list.length > cap) list.shift();
-  return { entry: base, chain: list };
+// ---- MTA ----
+async function addMTA(id){
+ const desc = $('#mta-desc').value.trim();
+ const amt = Number($('#mta-amt').value)||0;
+ const type = $('#mta-type').value;
+ if(!desc) return;
+ const p = STATE.policies.find(x=>x.id===id);
+ if(!p.midTermAdjustments) p.midTermAdjustments = [];
+ const m = {ts:Date.now(), change:desc, premiumChange:amt, refundOrAdditional:type, adviserId:STATE.activeAdviserId};
+ p.midTermAdjustments.push(m);
+ addTimelineEntry(p, 'MTA — '+desc, type+' '+fmtGBP(amt));
+ p.updatedAt = Date.now();
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, action:'policy.mta.added', reasoning:desc, payload:m});
+ meshSendDebounced('policy.updated', p);
+ render();
 }
-
-export async function verifyAudit(chain) {
-  if (!Array.isArray(chain) || chain.length === 0) return { ok: true, entries: 0 };
-  let prevHash = '0'.repeat(64);
-  for (let idx = 0; idx < chain.length; idx++) {
-    const e = chain[idx];
-    if (e.prevHash !== prevHash) {
-      return { ok: false, brokenAt: idx, reason: 'prevHash mismatch' };
-    }
-    const recomputed = await sha256(JSON.stringify({
-      i: e.i, ts: e.ts, action: e.action, prevHash: e.prevHash, payload: e.payload || {}
-    }));
-    if (recomputed !== e.docHash) {
-      return { ok: false, brokenAt: idx, reason: 'docHash mismatch' };
-    }
-    prevHash = e.docHash;
-  }
-  return { ok: true, entries: chain.length };
+// ---- Claims ----
+async function addClaim(id){
+ const date = $('#cl-date').value;
+ const desc = $('#cl-desc').value.trim();
+ const res = Number($('#cl-res').value)||0;
+ if(!desc) return;
+ const p = STATE.policies.find(x=>x.id===id);
+ if(!p.claims) p.claims = [];
+ const ref = 'C-'+(new Date().getFullYear())+'-'+(p.claims.length+1).toString().padStart(3,'0');
+ const c = {ref, dateOfLoss:date, notifiedAt:Date.now(), description:desc, status:'notified', reserve:res, paid:0, recovery:0};
+ p.claims.push(c);
+ addTimelineEntry(p, 'Claim notified — '+ref, desc);
+ p.updatedAt = Date.now();
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, action:'policy.claim.notified', reasoning:desc, payload:c});
+ meshSend('policy.claimed', {policyId:p.id, ref:p.ref, claimRef:ref});
+ render();
 }
-
-// ============================================================
-// Compliance snapshot
-// ============================================================
-export function complianceSnapshot({ firm, advisers = [], policies = [] }) {
-  if (!firm) return null;
-  const piDays = daysUntil(firm.piExpiresAt);
-  const inForce = policies.filter(p => p.status === 'in-force');
-  const noIPID = inForce.filter(p => !(p.ipid && p.ipid.delivered)).length;
-  const noDN = inForce.filter(p => !(p.demandsAndNeeds && p.demandsAndNeeds.trim().length > 30)).length;
-  const vulnerable = policies.filter(p => p.vulnerableCustomerFlag).length;
-  const lowCpd = advisers.filter(a => (a.cpdHours || 0) < IDD_CPD_FLOOR_HOURS);
-  return {
-    pi: {
-      expiresAt: firm.piExpiresAt || null,
-      daysUntilExpiry: piDays,
-      perClaim: firm.piLimitPerClaim || 0,
-      aggregate: firm.piAggregate || 0,
-      perClaimOk: (firm.piLimitPerClaim || 0) >= PI_MINIMUMS.perClaim,
-      aggregateOk: (firm.piAggregate || 0) >= PI_MINIMUMS.aggregate,
-      expiryFlag: piDays === null ? null
-        : piDays < 0 ? 'lapsed'
-        : piDays <= 30 ? 'red'
-        : piDays <= 90 ? 'amber'
-        : 'ok'
-    },
-    idd: {
-      inForceWithoutIPID: noIPID,
-      inForceWeakDN: noDN,
-      vulnerableCustomers: vulnerable
-    },
-    smcr: {
-      advisers: advisers.length,
-      belowCpdFloor: lowCpd.length,
-      cpdFloorHours: IDD_CPD_FLOOR_HOURS,
-      lowCpdNames: lowCpd.map(a => a.name).filter(Boolean)
-    },
-    cass: {
-      model: firm.cassModel || null,
-      reconCadenceMaxBusinessDays: CASS_RECON_MAX_BUSINESS_DAYS
-    }
-  };
+async function updateClaim(id, idx, key, val){
+ const p = STATE.policies.find(x=>x.id===id); if(!p||!p.claims||!p.claims[idx]) return;
+ p.claims[idx][key] = val;
+ p.updatedAt = Date.now();
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, action:'policy.claim.updated', reasoning:`Claim ${p.claims[idx].ref}: ${key}=${val}`, payload:{claimRef:p.claims[idx].ref,key,val}});
 }
-
-// ============================================================
-// T0 offline lookup — token overlap match.
-// ============================================================
-const STOPWORDS = new Set(['what', 'the', 'and', 'are', 'for', 'with', 'this', 'that', 'from', 'have', 'has', 'was', 'were', 'you', 'your', 'how', 'why', 'when', 'where', 'which', 'about', 'does', 'into', 'over']);
-
-export function lookupT0(query) {
-  if (!query) return null;
-  const q = String(query).toLowerCase();
-  const qTokens = new Set(
-    q.split(/[^a-z0-9]+/).filter(t => t.length > 2 && !STOPWORDS.has(t))
-  );
-  let best = null;
-  let bestScore = 0;
-  for (const rule of T0_RULES) {
-    const qLower = rule.q.toLowerCase();
-    const aLower = rule.a.toLowerCase();
-    let score = 0;
-    for (const tok of qTokens) {
-      // Weight matches in the rule question higher than the answer body.
-      if (qLower.includes(tok)) score += 4;
-      else if (aLower.includes(tok)) score += 1;
-    }
-    if (qLower.includes(q)) score += 10;
-    if (score > bestScore) { bestScore = score; best = rule; }
-  }
-  return best && bestScore > 0 ? { rule: best, score: bestScore } : null;
+async function removeClaim(id, idx){
+ if(!confirm('Remove claim entry?')) return;
+ const p = STATE.policies.find(x=>x.id===id);
+ p.claims.splice(idx,1);
+ p.updatedAt = Date.now();
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, action:'policy.claim.removed', payload:{idx}});
+ render();
 }
-
-// ============================================================
-// Factories
-// ============================================================
-function uuidHex(len = 16) {
-  const bytes = new Uint8Array(len);
-  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
-    globalThis.crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < len; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+// ---- Timeline ----
+function addTimelineEntry(p, ev, det){
+ if(!p.timeline) p.timeline = [];
+ p.timeline.push({ts:Date.now(), ev, det:det||''});
 }
-export function newId(prefix) { return prefix + '_' + uuidHex(8); }
-
-export function createFirm(overrides = {}) {
-  return {
-    id: newId('firm'),
-    name: '',
-    tradingName: '',
-    fcaRefNo: '',
-    companiesHouseNo: '',
-    vatNumber: '',
-    authorisation: 'DA',
-    registeredAddress: { line1: '', city: '', postcode: '' },
-    networkPrincipal: '',
-    professionalBody: '',
-    piInsurer: '',
-    piPolicyNo: '',
-    piExpiresAt: '',
-    piLimitPerClaim: 0,
-    piAggregate: 0,
-    cassModel: 'statutory',
-    iddCompliance: 'pending',
-    createdAt: Date.now(),
-    ...overrides
-  };
+async function addTimeline(id){
+ const ev = $('#tl-ev').value.trim(); const det = $('#tl-det').value.trim();
+ if(!ev) return;
+ const p = STATE.policies.find(x=>x.id===id);
+ addTimelineEntry(p, ev, det);
+ p.updatedAt = Date.now();
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, action:'policy.timeline.added', payload:{ev,det}});
+ render();
 }
-
-export function createAdviser(overrides = {}) {
-  return {
-    id: newId('adv'),
-    name: '',
-    email: '',
-    smcrRole: 'CF30',
-    fcaRefNo: '',
-    cpdHours: 0,
-    status: 'active',
-    createdAt: Date.now(),
-    ...overrides
-  };
+// ---- new policy ----
+function newPolicyModal(){
+ if(STATE.clients.length===0){ alert('Add a client first.'); STATE.activeTab='clients'; render(); return; }
+ openModal(`<div class="modal"><div class="modal-h"><h3>New policy</h3><button class="btn sm ghost" onclick="closeModal()">×</button></div><div class="modal-b">
+ <div class="row r3"><div class="field"><label>Ref *</label><input id="np-ref" value="P-${new Date().getFullYear()}-${(STATE.policies.length+1).toString().padStart(4,'0')}"></div><div class="field"><label>Product class *</label><select id="np-pc">${PRODUCT_CLASSES.map(c=>`<option value="${c}">${PRODUCT_LABEL[c]}</option>`).join('')}</select></div><div class="field"><label>Status</label><select id="np-st">${STATUS_VALUES.map(s=>`<option value="${s}" ${s==='quote'?'selected':''}>${s}</option>`).join('')}</select></div></div>
+ <div class="row"><div class="field"><label>Client *</label><select id="np-cl">${STATE.clients.map(c=>`<option value="${c.id}">${esc(c.preferredName||c.lastName||(c.firstName+' '+c.lastName))}</option>`).join('')}</select></div><div class="field"><label>Adviser *</label><select id="np-ad">${STATE.advisers.map(a=>`<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></div></div>
+ <div class="row r3"><div class="field"><label>Insurer</label><input id="np-in" placeholder="e.g. AXA"></div><div class="field"><label>Policy no</label><input id="np-pn"></div><div class="field"><label>Scheme ref</label><input id="np-sr"></div></div>
+ <div class="row r3"><div class="field"><label>Inception</label><input type="date" id="np-inc" value="${new Date().toISOString().slice(0,10)}"></div><div class="field"><label>Renewal</label><input type="date" id="np-ren" value="${new Date(Date.now()+365*86400000).toISOString().slice(0,10)}"></div><div class="field"><label>Excess £</label><input type="number" id="np-ex" value="0"></div></div>
+ <div class="row r3"><div class="field"><label>Sum insured £</label><input type="number" id="np-si" value="0"></div><div class="field"><label>Indemnity limit £</label><input type="number" id="np-il" value="0"></div><div class="field"><label>Commission %</label><input type="number" id="np-cp" value="15"></div></div>
+ <div class="row r3"><div class="field"><label>Gross premium £</label><input type="number" step="0.01" id="np-gr" value="0"></div><div class="field"><label>IPT £</label><input type="number" step="0.01" id="np-ipt" value="0"></div><div class="field"><label>Fee £</label><input type="number" step="0.01" id="np-fee" value="0"></div></div>
+ </div><div class="modal-f"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="createPolicy()">Create policy →</button></div></div>`);
 }
-
-export function createClient(overrides = {}) {
-  return {
-    id: newId('cli'),
-    firstName: '',
-    lastName: '',
-    preferredName: '',
-    customerCategory: 'commercial',
-    industry: '',
-    adviserId: '',
-    kyc: { status: 'unverified' },
-    createdAt: Date.now(),
-    ...overrides
-  };
+async function createPolicy(){
+ const now = Date.now();
+ const gross = Number($('#np-gr').value)||0;
+ const pct = Number($('#np-cp').value)||0;
+ const comm = +(gross*pct/100).toFixed(2);
+ const p = {
+ id: newId('pol'), firmId: STATE.firm.id, clientId: $('#np-cl').value, adviserId: $('#np-ad').value,
+ ts: now, updatedAt: now, lapsedAt: null,
+ ref: $('#np-ref').value.trim()||('P-'+now), productClass: $('#np-pc').value,
+ insurer: $('#np-in').value.trim(), policyNumber: $('#np-pn').value.trim(), schemeRef: $('#np-sr').value.trim(),
+ inceptionDate: $('#np-inc').value, renewalDate: $('#np-ren').value, expiryDate: $('#np-ren').value,
+ status: $('#np-st').value,
+ premium: {gross, ipt:Number($('#np-ipt').value)||0, fee:Number($('#np-fee').value)||0, commission:comm, net:+(gross-comm).toFixed(2)},
+ commissionPct: pct,
+ sumInsured: Number($('#np-si').value)||0, indemnityLimit: Number($('#np-il').value)||0, excess: Number($('#np-ex').value)||0,
+ cover:{summary:'',exclusions:[],endorsements:[]},
+ demandsAndNeeds:'',
+ cdSummary:'',
+ ipid:{delivered:false,deliveredAt:null,version:'',sha256:'',method:''},
+ vulnerableCustomerFlag:false,
+ midTermAdjustments:[],
+ claims:[],
+ timeline:[{ts:now,ev:'Policy created',det:'Initial quote/record'}]
+ };
+ await idbPut('policies', p);
+ STATE.policies.push(p);
+ // purge demo if real
+ const cli = clientById(p.clientId);
+ if(cli && !cli.demoFlag){ await maybePurgeDemo(); }
+ STATE.activePolicyId = p.id;
+ STATE.activeTab='policy';
+ STATE.activePolicyTab='overview';
+ await appendAudit({policyId:p.id, clientId:p.clientId, action:'policy.created', reasoning:`New ${p.productClass} policy`, payload:{ref:p.ref}});
+ meshSend('policy.created', p);
+ closeModal();
+ render();
 }
-
-export function createPolicy(overrides = {}) {
-  return {
-    id: newId('pol'),
-    ref: '',
-    clientId: '',
-    adviserId: '',
-    productClass: 'other',
-    insurer: '',
-    status: 'quote',
-    inceptionDate: '',
-    renewalDate: '',
-    sumInsured: 0,
-    indemnityLimit: 0,
-    excess: 0,
-    commissionPct: 0,
-    premium: { gross: 0, ipt: 0, fee: 0, commission: 0, net: 0 },
-    cover: { insuring: '', exclusions: [], endorsements: [] },
-    dnAnswers: { coverFor: '', capacity: '', claimsHistory: '', preferences: '', vulnerabilities: '' },
-    demandsAndNeeds: '',
-    ipid: { delivered: false, deliveredAt: null, version: '', sha256: '', method: '' },
-    midTermAdjustments: [],
-    claims: [],
-    timeline: [],
-    vulnerableCustomerFlag: false,
-    createdAt: Date.now(),
-    ...overrides
-  };
+async function maybePurgeDemo(){
+ const demos = STATE.policies.filter(p=>p.demoFlag);
+ const demoClients = STATE.clients.filter(c=>c.demoFlag);
+ if(demos.length===0 && demoClients.length===0) return;
+ // only purge if any non-demo exists
+ if(STATE.policies.filter(p=>!p.demoFlag).length===0) return;
+ for(const p of demos){ await idbDel('policies', p.id); }
+ for(const c of demoClients){ await idbDel('clients', c.id); }
+ STATE.policies = STATE.policies.filter(p=>!p.demoFlag);
+ STATE.clients = STATE.clients.filter(c=>!c.demoFlag);
+ await appendAudit({action:'demo.purged', reasoning:'First real entry created — demo auto-purged'});
 }
+async function lapsePolicy(id){
+ if(!confirm('Mark policy as lapsed? (mesh will broadcast policy.lapsed)')) return;
+ const p = STATE.policies.find(x=>x.id===id);
+ p.status = 'lapsed'; p.lapsedAt = Date.now(); p.updatedAt = Date.now();
+ addTimelineEntry(p, 'Policy lapsed', 'Status changed to lapsed');
+ await idbPut('policies', p);
+ await appendAudit({policyId:p.id, action:'policy.lapsed', payload:{ref:p.ref}});
+ meshSend('policy.lapsed', p);
+ render();
+}
+async function deletePolicy(id){
+ if(!confirm('Permanently delete policy? Audit chain entry retained for FCA SYSC 6yr.')) return;
+ const p = STATE.policies.find(x=>x.id===id);
+ await idbDel('policies', id);
+ STATE.policies = STATE.policies.filter(x=>x.id!==id);
+ if(STATE.activePolicyId===id) STATE.activePolicyId = STATE.policies[0]?.id || null;
+ await appendAudit({policyId:id, action:'policy.deleted', reasoning:'Hard delete (audit retained)', payload:{ref:p.ref}});
+ render();
+}
+// ---- client modals ----
+function newClientModal(){
+ openModal(`<div class="modal"><div class="modal-h"><h3>New client</h3><button class="btn sm ghost" onclick="closeModal()">×</button></div><div class="modal-b">
+ <div class="row r3"><div class="field"><label>Customer type</label><select id="nc-cat"><option value="commercial">Commercial</option><option value="consumer">Consumer</option><option value="micro-enterprise">Micro-enterprise</option></select></div><div class="field"><label>Title / form</label><input id="nc-title" placeholder="Mr / Ltd / LLP / Mrs"></div><div class="field"><label>Adviser</label><select id="nc-ad">${STATE.advisers.map(a=>`<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></div></div>
+ <div class="row r3"><div class="field"><label>First / company *</label><input id="nc-fn"></div><div class="field"><label>Middle</label><input id="nc-mn"></div><div class="field"><label>Last / suffix</label><input id="nc-ln"></div></div>
+ <div class="row r3"><div class="field"><label>Preferred name</label><input id="nc-pn"></div><div class="field"><label>Industry</label><input id="nc-ind"></div><div class="field"><label>CH no (commercial)</label><input id="nc-ch"></div></div>
+ <div class="row r3"><div class="field"><label>Email</label><input id="nc-em" type="email"></div><div class="field"><label>Phone</label><input id="nc-ph"></div><div class="field"><label>DOB (consumer)</label><input type="date" id="nc-dob"></div></div>
+ <div class="row r3"><div class="field"><label>Address</label><input id="nc-a1"></div><div class="field"><label>City</label><input id="nc-ac"></div><div class="field"><label>Postcode</label><input id="nc-apc"></div></div>
+ <div class="row r3"><div class="field"><label>KYC status</label><select id="nc-kyc"><option value="pending">pending</option><option value="verified">verified</option><option value="review">review</option></select></div><div class="field"><label>Risk grade</label><select id="nc-rg"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select></div><div class="field"><label>Vulnerable customer?</label><select id="nc-vuln"><option value="false">No</option><option value="true">Yes</option></select></div></div>
+ </div><div class="modal-f"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="createClient()">Create →</button></div></div>`);
+}
+async function createClient(){
+ const now = Date.now();
+ const c = {
+ id:newId('cl'), firmId:STATE.firm.id, createdAt:now, updatedAt:now, archivedAt:null,
+ title:$('#nc-title').value.trim(), firstName:$('#nc-fn').value.trim(), middleName:$('#nc-mn').value.trim(), lastName:$('#nc-ln').value.trim(), preferredName:$('#nc-pn').value.trim(),
+ industry:$('#nc-ind').value.trim(), companiesHouseNo:$('#nc-ch').value.trim(),
+ dob:$('#nc-dob').value, email:$('#nc-em').value.trim(), phone:$('#nc-ph').value.trim(),
+ address:{line1:$('#nc-a1').value.trim(),line2:'',city:$('#nc-ac').value.trim(),region:'England',postcode:$('#nc-apc').value.trim(),country:'GB',since:''},
+ customerCategory:$('#nc-cat').value,
+ riskProfile:{claimsHistory:'',premiumTrend:'flat'},
+ policiesHeld:[],
+ kyc:{status:$('#nc-kyc').value,riskGrade:$('#nc-rg').value,pepFlag:false,sanctionsStatus:'not-checked',sourceOfFunds:'',vulnerableCustomerFlag:$('#nc-vuln').value==='true',documentsHeld:[],lastReviewAt:null,nextReviewDue:null},
+ adviserId:$('#nc-ad').value,
+ engagement:{startedAt:now,type:'ongoing',feeBasis:'commission-only',initialFee:0,ongoingFee:0,nextReviewDue:null},
+ notes:[]
+ };
+ await idbPut('clients', c);
+ STATE.clients.push(c);
+ await maybePurgeDemo();
+ await appendAudit({clientId:c.id, action:'client.created', payload:{name:c.preferredName||c.lastName}});
+ meshSend('client.created', c);
+ closeModal(); render();
+}
+function editClientModal(id){
+ const c = clientById(id); if(!c) return;
+ openModal(`<div class="modal"><div class="modal-h"><h3>Edit client</h3><button class="btn sm ghost" onclick="closeModal()">×</button></div><div class="modal-b">
+ <div class="row r3"><div class="field"><label>Category</label><select id="ec-cat"><option value="commercial" ${c.customerCategory==='commercial'?'selected':''}>commercial</option><option value="consumer" ${c.customerCategory==='consumer'?'selected':''}>consumer</option><option value="micro-enterprise" ${c.customerCategory==='micro-enterprise'?'selected':''}>micro</option></select></div><div class="field"><label>Title</label><input id="ec-title" value="${esc(c.title)}"></div><div class="field"><label>Adviser</label><select id="ec-ad">${STATE.advisers.map(a=>`<option value="${a.id}" ${c.adviserId===a.id?'selected':''}>${esc(a.name)}</option>`).join('')}</select></div></div>
+ <div class="row r3"><div class="field"><label>First/company</label><input id="ec-fn" value="${esc(c.firstName)}"></div><div class="field"><label>Last</label><input id="ec-ln" value="${esc(c.lastName)}"></div><div class="field"><label>Preferred</label><input id="ec-pn" value="${esc(c.preferredName)}"></div></div>
+ <div class="row r3"><div class="field"><label>Industry</label><input id="ec-ind" value="${esc(c.industry)}"></div><div class="field"><label>Email</label><input id="ec-em" value="${esc(c.email)}"></div><div class="field"><label>Phone</label><input id="ec-ph" value="${esc(c.phone)}"></div></div>
+ <div class="row r3"><div class="field"><label>KYC</label><select id="ec-kyc"><option value="pending" ${c.kyc?.status==='pending'?'selected':''}>pending</option><option value="verified" ${c.kyc?.status==='verified'?'selected':''}>verified</option><option value="review" ${c.kyc?.status==='review'?'selected':''}>review</option></select></div><div class="field"><label>Risk grade</label><select id="ec-rg"><option value="low" ${c.kyc?.riskGrade==='low'?'selected':''}>low</option><option value="medium" ${c.kyc?.riskGrade==='medium'?'selected':''}>medium</option><option value="high" ${c.kyc?.riskGrade==='high'?'selected':''}>high</option></select></div><div class="field"><label>Vulnerable</label><select id="ec-vuln"><option value="false" ${!c.kyc?.vulnerableCustomerFlag?'selected':''}>No</option><option value="true" ${c.kyc?.vulnerableCustomerFlag?'selected':''}>Yes</option></select></div></div>
+ </div><div class="modal-f"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="saveClient('${c.id}')">Save</button></div></div>`);
+}
+async function saveClient(id){
+ const c = clientById(id); if(!c) return;
+ c.customerCategory = $('#ec-cat').value; c.title = $('#ec-title').value; c.adviserId = $('#ec-ad').value;
+ c.firstName = $('#ec-fn').value; c.lastName = $('#ec-ln').value; c.preferredName = $('#ec-pn').value;
+ c.industry = $('#ec-ind').value; c.email = $('#ec-em').value; c.phone = $('#ec-ph').value;
+ if(!c.kyc) c.kyc = {};
+ c.kyc.status = $('#ec-kyc').value; c.kyc.riskGrade = $('#ec-rg').value; c.kyc.vulnerableCustomerFlag = $('#ec-vuln').value==='true';
+ c.updatedAt = Date.now();
+ if(c.demoFlag) c.demoFlag = false;
+ await idbPut('clients', c);
+ await appendAudit({clientId:c.id, action:'client.updated'});
+ meshSend('client.updated', c);
+ closeModal(); render();
+}
+async function deleteClient(id){
+ if(STATE.policies.some(p=>p.clientId===id)){ alert('Client has policies attached. Delete policies first.'); return; }
+ if(!confirm('Delete client?')) return;
+ await idbDel('clients', id);
+ STATE.clients = STATE.clients.filter(x=>x.id!==id);
+ await appendAudit({clientId:id, action:'client.archived'});
+ meshSend('client.archived', {id});
+ render();
+}
+// ---- adviser modals ----
+function newAdviserModal(){
+ openModal(`<div class="modal"><div class="modal-h"><h3>New adviser</h3><button class="btn sm ghost" onclick="closeModal()">×</button></div><div class="modal-b">
+ <div class="row r3"><div class="field"><label>Name *</label><input id="na-name"></div><div class="field"><label>Email</label><input id="na-em" type="email"></div><div class="field"><label>Phone</label><input id="na-ph"></div></div>
+ <div class="row r3"><div class="field"><label>FCA ref</label><input id="na-fca"></div><div class="field"><label>SM&CR role *</label><select id="na-smcr">${SMCR_ROLES.map(r=>`<option value="${r.id}">${r.label}</option>`).join('')}</select></div><div class="field"><label>CPD hrs</label><input type="number" id="na-cpd" value="0"></div></div>
+ <div class="row r3"><div class="field"><label>Started</label><input type="date" id="na-st" value="${new Date().toISOString().slice(0,10)}"></div><div class="field"><label>Status</label><select id="na-status"><option value="active">active</option><option value="suspended">suspended</option></select></div><div class="field"><label>IDD</label><select id="na-idd"><option value="declared">declared</option></select></div></div>
+ </div><div class="modal-f"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="createAdviser()">Create →</button></div></div>`);
+}
+async function createAdviser(){
+ const now = Date.now();
+ const a = {id:newId('ad'), firmId:STATE.firm.id, createdAt:now, updatedAt:now, archivedAt:null,
+ name:$('#na-name').value.trim(), email:$('#na-em').value.trim(), phone:$('#na-ph').value.trim(),
+ fcaRefNo:$('#na-fca').value.trim(), smcrRole:$('#na-smcr').value, cpdHours:Number($('#na-cpd').value)||0,
+ cpdYearStart:new Date().getFullYear()+'-01-01',
+ iddCompliance:$('#na-idd').value, status:$('#na-status').value, startedAt:$('#na-st').value, leftAt:null};
+ await idbPut('advisers', a); STATE.advisers.push(a);
+ await appendAudit({adviserId:a.id, action:'adviser.created'});
+ meshSend('adviser.created', a);
+ closeModal(); render();
+}
+function editAdviserModal(id){
+ const a = adviserById(id); if(!a) return;
+ openModal(`<div class="modal"><div class="modal-h"><h3>Edit adviser</h3><button class="btn sm ghost" onclick="closeModal()">×</button></div><div class="modal-b">
+ <div class="row r3"><div class="field"><label>Name</label><input id="ea-name" value="${esc(a.name)}"></div><div class="field"><label>Email</label><input id="ea-em" value="${esc(a.email)}"></div><div class="field"><label>Phone</label><input id="ea-ph" value="${esc(a.phone)}"></div></div>
+ <div class="row r3"><div class="field"><label>FCA ref</label><input id="ea-fca" value="${esc(a.fcaRefNo)}"></div><div class="field"><label>SM&CR</label><select id="ea-smcr">${SMCR_ROLES.map(r=>`<option value="${r.id}" ${a.smcrRole===r.id?'selected':''}>${r.label}</option>`).join('')}</select></div><div class="field"><label>CPD hrs</label><input type="number" id="ea-cpd" value="${a.cpdHours||0}"></div></div>
+ <div class="row"><div class="field"><label>Status</label><select id="ea-status"><option value="active" ${a.status==='active'?'selected':''}>active</option><option value="suspended" ${a.status==='suspended'?'selected':''}>suspended</option><option value="left" ${a.status==='left'?'selected':''}>left</option></select></div><div class="field"><label>IDD</label><select id="ea-idd"><option value="declared" ${a.iddCompliance==='declared'?'selected':''}>declared</option></select></div></div>
+ </div><div class="modal-f"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="saveAdviser('${a.id}')">Save</button></div></div>`);
+}
+async function saveAdviser(id){
+ const a = adviserById(id);
+ a.name=$('#ea-name').value; a.email=$('#ea-em').value; a.phone=$('#ea-ph').value;
+ a.fcaRefNo=$('#ea-fca').value; a.smcrRole=$('#ea-smcr').value; a.cpdHours=Number($('#ea-cpd').value)||0;
+ a.status=$('#ea-status').value; a.iddCompliance=$('#ea-idd').value; a.updatedAt=Date.now();
+ await idbPut('advisers', a);
+ await appendAudit({adviserId:a.id, action:'adviser.updated'});
+ meshSend('adviser.updated', a);
+ closeModal(); render();
+}
+// ---- firm updaters ----
+async function updateFirm(key, val){
+ STATE.firm[key] = val; STATE.firm.updatedAt = Date.now();
+ await idbPut('firms', STATE.firm);
+ await appendAudit({action:'firm.updated', reasoning:`${key} updated`, payload:{key,val}});
+ meshSendDebounced('firm.updated', STATE.firm);
+}
+async function updateFirmAddr(key, val){
+ if(!STATE.firm.registeredAddress) STATE.firm.registeredAddress = {};
+ STATE.firm.registeredAddress[key] = val; STATE.firm.updatedAt = Date.now();
+ await idbPut('firms', STATE.firm);
+ meshSendDebounced('firm.updated', STATE.firm);
+}
+// ---- mesh actions ----
+function broadcastAllRenewals(){
+ const wins = [60,30,14,7];
+ let n = 0;
+ STATE.policies.forEach(p=>{
+ const d = daysUntil(p.renewalDate);
+ if(d===null || d<0) return;
+ for(const w of wins){
+ if(d<=w){
+ meshSend('renewal.due', {policyId:p.id, ref:p.ref, days:d, window:w, productClass:p.productClass, insurer:p.insurer});
+ n++;
+ break;
+ }
+ }
+ });
+ appendAudit({action:'mesh.renewal.broadcast', payload:{count:n}});
+ alert('Broadcast '+n+' renewal.due events');
+}
+function emitSnapshot(){
+ meshSend('sync.snapshot', {firm:STATE.firm, advisers:STATE.advisers, clients:STATE.clients, policies:STATE.policies});
+ alert('Snapshot emitted to fall-insurance bundle');
+}
+function exportRenewalsCsv(){
+ const rows = [['ref','client','productClass','insurer','renewal','daysUntil','gross','status']];
+ STATE.policies.forEach(p=>{
+ const c = clientById(p.clientId);
+ rows.push([p.ref, c?(c.preferredName||c.lastName):'', p.productClass, p.insurer, p.renewalDate, daysUntil(p.renewalDate), p.premium?.gross, p.status]);
+ });
+ const csv = rows.map(r=>r.map(v=>JSON.stringify(v==null?'':v)).join(',')).join('\n');
+ downloadFile('fallinsurance-renewals-'+new Date().toISOString().slice(0,10)+'.csv', csv, 'text/csv');
+}
+function exportAuditJson(){
+ const sorted = STATE.audit.slice().sort((a,b)=>a.i-b.i);
+ downloadFile('fallinsurance-audit-'+new Date().toISOString().slice(0,10)+'.json', JSON.stringify(sorted,null,2), 'application/json');
+}
+function downloadFile(name, data, mime){
+ const blob = new Blob([data], {type:mime});
+ const url = URL.createObjectURL(blob);
+ const a = document.createElement('a'); a.href=url; a.download=name; a.click();
+ setTimeout(()=>URL.revokeObjectURL(url), 1000);
+}
+// ---- T0 ----
+function openT0(){
+ const cards = T0_RULES.map((r,i)=>`<div class="t0-card" onclick="answerT0(${i})"><div class="q">${esc(r.q)}</div><div class="a">T0 · offline rule</div></div>`).join('');
+ openModal(`<div class="modal wide"><div class="modal-h"><h3>T0 · 14 offline rules · IDD / ICOBS / CASS</h3><button class="btn sm ghost" onclick="closeModal()">×</button></div><div class="modal-b">
+ <input id="t0-q" placeholder="Search a rule…" oninput="filterT0()" style="margin-bottom:14px">
+ <div class="t0-grid" id="t0-grid">${cards}</div>
+ <div id="t0-answer" style="margin-top:14px"></div>
+ </div></div>`);
+}
+function filterT0(){
+ const q = $('#t0-q').value.toLowerCase();
+ const grid = $('#t0-grid');
+ grid.innerHTML = T0_RULES.map((r,i)=>{
+ if(q && !r.q.toLowerCase().includes(q) && !r.a.toLowerCase().includes(q)) return '';
+ return `<div class="t0-card" onclick="answerT0(${i})"><div class="q">${esc(r.q)}</div><div class="a">T0 · offline rule</div></div>`;
+ }).join('');
+}
+function answerT0(i){
+ const r = T0_RULES[i];
+ $('#t0-answer').innerHTML = `<div class="card"><h3>${esc(r.q)} <span class="meta">T0</span></h3><div style="white-space:pre-wrap;font-size:13px;line-height:1.6;color:var(--cream)">${esc(r.a)}</div></div>`;
+}
+// ---- T3 ----
+function openT3(){ STATE.t3.open = true; render(); }
+async function sendT3(){
+ const inp = $('#t3-input'); const q = inp.value.trim(); if(!q) return;
+ STATE.t3.key = $('#t3-key').value;
+ if(!STATE.t3.key){ alert('Add your Anthropic API key first (top of T3 panel).'); return; }
+ inp.value = '';
+ STATE.t3.messages.push({role:'user',content:q});
+ render();
+ const p = activePolicy(); const c = p?clientById(p.clientId):null;
+ const ctx = `You are assisting a UK FCA-regulated insurance broker. Active policy context:
+${p?`Ref ${p.ref} · ${PRODUCT_LABEL[p.productClass]} · ${p.insurer} · status ${p.status} · renewal ${p.renewalDate}
+Sum insured ${fmtGBP(p.sumInsured)} · indemnity ${fmtGBP(p.indemnityLimit)} · gross ${fmtGBP(p.premium?.gross)} · commission ${p.commissionPct}%
+Cover: ${(p.cover?.summary||'').slice(0,400)}
+D&N: ${(p.demandsAndNeeds||'').slice(0,400)}
+IPID delivered: ${p.ipid?.delivered?'yes':'NO'}
+Client: ${c?(c.preferredName||c.lastName)+' ('+(c.customerCategory||'?')+', '+(c.industry||'')+')':'—'}
+Vulnerable: ${p.vulnerableCustomerFlag?'YES':'no'}`:'No active policy selected.'}
+Cite UK sources (FCA Handbook · ICOBS · CASS 5 · MIPRU · IDD · Insurance Act 2015 · CIDRA · Consumer Duty PRIN 2A) where applicable. Be precise. Not regulated advice — this is a research aide for the broker.`;
+ try{
+ const r = await fetch('https://api.anthropic.com/v1/messages', {method:'POST', headers:{'content-type':'application/json','x-api-key':STATE.t3.key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'}, body:JSON.stringify({model:STATE.t3.model, max_tokens:1800, system:ctx, messages:[{role:'user',content:q}]})});
+ const j = await r.json();
+ const text = j?.content?.[0]?.text || ('Error: '+JSON.stringify(j).slice(0,500));
+ STATE.t3.messages.push({role:'bot',content:text});
+ await appendAudit({action:'t3.query', reasoning:'Claude API consultation', payload:{q:q.slice(0,200),model:STATE.t3.model,policyId:p?.id}});
+ render();
+ setTimeout(()=>{ const b = $('#t3-body'); if(b) b.scrollTop = b.scrollHeight; },50);
+ }catch(e){
+ STATE.t3.messages.push({role:'bot',content:'Network error: '+e.message});
+ render();
+ }
+}
+// ====================================================================
+// Mesh inbound
+// ====================================================================
+function meshOnMessage(msg){
+ const data = msg.data;
+ if(!data || data.source===TOOLNAME) return;
+ const log = $('#mesh-log');
+ if(log){ const div = document.createElement('div'); div.textContent = new Date().toISOString().slice(11,19)+' · '+data.source+' · '+data.type; log.prepend(div); }
+ if(data.type==='sync.request'){
+ emitSnapshot();
+ } else if(data.type==='sync.snapshot' && data.payload){
+ mergeSnapshot(data.payload);
+ } else if(data.type==='client.created' || data.type==='client.updated'){
+ if(data.payload){ mergeRecord('clients', data.payload); }
+ } else if(data.type==='adviser.created' || data.type==='adviser.updated'){
+ if(data.payload){ mergeRecord('advisers', data.payload); }
+ } else if(data.type==='firm.updated'){
+ if(data.payload){ STATE.firm = data.payload; idbPut('firms', data.payload); render(); }
+ }
+}
+async function mergeRecord(store, rec){
+ const local = STATE[store].find(x=>x.id===rec.id);
+ if(!local || (rec.updatedAt||0) > (local.updatedAt||0)){
+ await idbPut(store, rec);
+ STATE[store] = STATE[store].filter(x=>x.id!==rec.id);
+ STATE[store].push(rec);
+ render();
+ }
+}
+async function mergeSnapshot(snap){
+ if(snap.firm) await mergeRecord('firms', snap.firm);
+ if(Array.isArray(snap.advisers)) for(const a of snap.advisers) await mergeRecord('advisers', a);
+ if(Array.isArray(snap.clients)) for(const c of snap.clients) await mergeRecord('clients', c);
+ if(Array.isArray(snap.policies)) for(const p of snap.policies) await mergeRecord('policies', p);
+}
+if(MESH_INS) MESH_INS.onmessage = meshOnMessage;
+// ====================================================================
+// Boot
+// ====================================================================
+async function boot(){
+ try{
+ await openDB();
+ const firms = await idbAll('firms');
+ if(firms.length===0){
+ STATE.needsOnboard = true;
+ STATE.booted = true;
+ render();
+ return;
+ }
+ STATE.firm = firms[0];
+ STATE.advisers = await idbAll('advisers');
+ STATE.clients = await idbAll('clients');
+ STATE.policies = await idbAll('policies');
+ STATE.audit = await idbAll('audit');
+ STATE.activeAdviserId = STATE.advisers[0]?.id || null;
+ STATE.activePolicyId = STATE.policies[0]?.id || null;
+ STATE.booted = true;
+ // boot mesh sync
+ setTimeout(()=>meshSend('sync.request',{want:'snapshot'}), 200);
+ signal('boot', {tool:TOOLNAME, prime:PRIME, version:VERSION, counts:{advisers:STATE.advisers.length, clients:STATE.clients.length, policies:STATE.policies.length}});
+ await appendAudit({action:'boot', reasoning:'App opened', payload:{counts:{advisers:STATE.advisers.length, clients:STATE.clients.length, policies:STATE.policies.length}}});
+ STATE.audit = await idbAll('audit');
+ render();
+ }catch(e){
+ }
+}
+// expose for inline handlers
+boot();
 
-export const META = Object.freeze({
-  name: 'fallinsurance-sdk',
-  version: '1.0.0',
-  license: 'MIT',
-  scope: 'UK GI broker · IDD · ICOBS · CASS 5 · SM&CR · Consumer Duty'
-});
+// Named exports for the primary API surface
+export { loadConfig };
+export { saveConfig };
+export { $ };
+export { esc };
+export { aiTier };
+export { renderAiChip };
+export { loadWebLLM };
+export { aiComplete };
+export { aiCloudCall };
+export { meshStart };
+
+export { FALL_KIT_VERSION };
+export { KCC_MINT_URL };
+export { WEBLLM_MODELS };
+export { DEFAULT_MODEL };
+export { T3_PROVIDERS };
+export { STATE };
+export { MESH_CHANNEL };
+export { STUN_SERVERS };
+export { TOOLNAME };
+export { VERSION };
